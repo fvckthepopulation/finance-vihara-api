@@ -55,7 +55,19 @@ class TransactionController extends Controller
         $akunKas = \App\Models\Account::query()->pluck('name', 'code');
         $paginator = (clone $wrapped)
             ->orderByDesc('date')->orderByDesc('id')
-            ->paginate($perPage)
+            ->paginate($perPage);
+
+        // Status donasi KalyanaMitta (Di KalyanaMitta / Ditransfer KM /
+        // Settled) — dokumen penerimaannya sendiri selalu posted, tapi uangnya
+        // baru diterima vihara setelah transfer KM direkonsiliasi.
+        $penerimaanKmIds = collect($paginator->items())
+            ->filter(fn ($row) => $row->source === 'km' && $row->tipe === 'Penerimaan')
+            ->pluck('id')->all();
+        $kmStatus = $penerimaanKmIds === []
+            ? collect()
+            : \App\Models\KmDonation::query()->whereIn('penerimaan_id', $penerimaanKmIds)->pluck('status', 'penerimaan_id');
+
+        $paginator = $paginator
             ->through(fn ($row) => [
                 'id' => (int) $row->id,
                 'tipe' => $row->tipe,
@@ -68,6 +80,9 @@ class TransactionController extends Controller
                 'method' => $row->method,
                 'source' => $row->source,
                 'status' => $row->status,
+                'km_status' => $row->source === 'km' && $row->tipe === 'Penerimaan'
+                    ? ($kmStatus[(int) $row->id] ?? null)
+                    : null,
                 'counterparty' => $row->counterparty,
                 'reference' => $row->reference,
                 'description' => $row->description,

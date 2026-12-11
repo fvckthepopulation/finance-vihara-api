@@ -87,7 +87,8 @@ class KasBankController extends Controller
             ->groupBy('source_bank_account_id')->selectRaw('source_bank_account_id, SUM(amount) AS s')
             ->pluck('s', 'source_bank_account_id');
         // Payout PG Clearing → rekening (JE Dr 1130 / Kr 1160, Phase 7 KM).
-        $settleIn = DB::table('km_settlements')->whereNotNull('bank_account_id')
+        // Hanya settlement yang transfernya sudah direkonsiliasi (berjurnal).
+        $settleIn = DB::table('km_settlements')->where('status', 'settled')->whereNotNull('bank_account_id')
             ->groupBy('bank_account_id')->selectRaw('bank_account_id, SUM(net) AS s')
             ->pluck('s', 'bank_account_id');
 
@@ -381,11 +382,13 @@ class KasBankController extends Controller
 
         // Payout settlement KM masuk rekening (net) — tidak lewat penerimaan.
         $settlement = DB::table('km_settlements')
+            ->where('status', 'settled')
             ->whereNotNull('bank_account_id')
             ->when($viharaIds !== null, fn ($q) => $q->whereIn('vihara_id', $viharaIds))
             ->when($bankAccountId, fn ($q) => $q->where('bank_account_id', $bankAccountId))
             ->selectRaw(
-                "id, settled_at::date AS date, 'Settlement KM ' || ref AS name, "
+                "id, COALESCE((SELECT b.date FROM bank_statement_lines b WHERE b.id = km_settlements.bank_statement_line_id), settled_at::date) AS date, "
+                . "'Settlement KM ' || ref AS name, "
                 . "'Penerimaan' AS tipe, bank_account_id, net AS masuk, NULL::numeric AS keluar",
             );
 

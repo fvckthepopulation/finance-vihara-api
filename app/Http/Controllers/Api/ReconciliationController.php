@@ -9,6 +9,7 @@ use App\Models\Penerimaan;
 use App\Models\ReconciliationRun;
 use App\Models\ViharaBankAccount;
 use App\Services\BankReconMatchingService;
+use App\Services\KmSettlementPosting;
 use App\Services\BankStatementImportService;
 use App\Services\ViharaScopeService;
 use Illuminate\Http\JsonResponse;
@@ -20,8 +21,10 @@ use Illuminate\Support\Facades\DB;
  * Rekonsiliasi — 3 area sesuai mockup:
  * 1. Rekonsiliasi Bank per rekening fisik (run per rekening per bulan,
  *    statement lines manual/import, auto-matcher, complete).
- * 2. PG Clearing 1160 (read-only; settlement per-donasi real dari km_donations
- *    / km_settlements — webhook KM Finance, lihat KmWebhookController).
+ * 2. PG Clearing (KM) 1160 (read-only; per-donasi dari
+ *    km_donations / km_settlements — webhook KM Finance, lihat
+ *    KmWebhookController). Settlement KM baru settled saat transfernya
+ *    dicocokkan di rekonsiliasi bank (area 1) dan run-nya diselesaikan.
  * 3. Suspense 2310 (daftar donasi belum teridentifikasi; reklasifikasi ada
  *    di PenerimaanController::reklasifikasi).
  */
@@ -375,6 +378,16 @@ class ReconciliationController extends Controller
             ], 422);
         }
 
+        // Settlement KM dijurnal sebesar net-nya, jadi transfer di rekening
+        // koran harus persis sama — selisih berarti transfer lain / salah group.
+        if ($data['matched_type'] === BankStatementLine::TIPE_KM_SETTLEMENT
+            && abs((float) $line->debit - (float) $row['amount']) > 1.0) {
+            return response()->json([
+                'message' => 'Nominal transfer di rekening koran tidak sama dengan net settlement KM ('
+                    . number_format((float) $row['amount'], 0, ',', '.') . ').',
+            ], 422);
+        }
+
         $line->update([
             'matched_type' => $data['matched_type'],
             'matched_id' => $data['matched_id'],
@@ -552,6 +565,10 @@ class ReconciliationController extends Controller
         // berubah (FV-52 poin 5).
         $this->bukukanSetoranTunai($reconciliation, $request);
 
+        // Sama halnya transfer settlement KalyanaMitta: komisi + uang masuk
+        // baru dijurnal, dan donasinya baru settled, saat rekon selesai.
+        $this->bukukanSettlementKm($reconciliation, $request);
+
         $reconciliation->update([
             'status' => 'completed',
             'system_balance' => $systemBalance,
@@ -563,6 +580,27 @@ class ReconciliationController extends Controller
         ]);
 
         return response()->json($this->runArray($reconciliation->fresh()->load('bankAccount')));
+    }
+
+    /**
+     * Bukukan settlement KM untuk tiap baris koran yang dicocokkan ke
+     * km_settlement di run ini (lihat KmSettlementPosting).
+     */
+    private function bukukanSettlementKm(ReconciliationRun $reconciliation, Request $request): void
+    {
+        $baris = $reconciliation->bankLines()
+            ->where('matched_type', BankStatementLine::TIPE_KM_SETTLEMENT)
+            ->get();
+
+        DB::transaction(function () use ($baris, $reconciliation, $request) {
+            foreach ($baris as $line) {
+                $settlement = KmSettlement::query()->lockForUpdate()->find($line->matched_id);
+                if ($settlement === null) {
+                    continue;
+                }
+                KmSettlementPosting::post($settlement, $line, $reconciliation, $request->user()?->id);
+            }
+        });
     }
 
     /**
@@ -699,7 +737,7 @@ class ReconciliationController extends Controller
         // dicairkan: tanpa km_donation (data legacy/manual) atau km_donation
         // masih paid. Yang settled hilang dari daftar.
         $pending = Penerimaan::query()
-            ->with('kmDonation:id,penerimaan_id,ref,status')
+            ->with('kmDonation:id,penerimaan_id,ref,status,settlement_id', 'kmDonation.settlement:id,ref')
             ->when($viharaIds !== null, fn ($q) => $q->whereIn('vihara_id', $viharaIds))
             ->where('status', 'posted')->where('method', 'auto_credit')
             ->whereBetween('date', [$startD, $endD])
@@ -715,8 +753,10 @@ class ReconciliationController extends Controller
                 'name' => $p->name ?? $p->code,
                 'category_label' => Penerimaan::CATEGORIES[$p->category]['label'] ?? $p->category,
                 'amount' => $p->amount,
-                'status' => $p->kmDonation?->status === 'settled' ? 'Settled' : 'Escrow',
+                'status' => \App\Models\KmDonation::STATUS_LABELS[$p->kmDonation?->status ?? 'paid'] ?? 'Di KalyanaMitta',
+                'status_key' => $p->kmDonation?->status ?? 'paid',
                 'km_ref' => $p->kmDonation?->ref,
+                'settlement_ref' => $p->kmDonation?->settlement?->ref,
             ])
             ->values();
 
@@ -749,6 +789,9 @@ class ReconciliationController extends Controller
                 'net' => $s->net,
                 'bank_label' => $s->bankAccount?->label(),
                 'donation_count' => $s->donations_count,
+                'status' => $s->status,
+                'status_label' => $s->status === KmSettlement::STATUS_SETTLED ? 'Settled' : 'Menunggu rekon',
+                'reconciled_at' => $s->reconciled_at?->setTimezone(config('app.timezone'))->toDateString(),
             ])
             ->values();
 

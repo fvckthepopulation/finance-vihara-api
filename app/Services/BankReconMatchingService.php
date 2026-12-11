@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\BankStatementLine;
+use App\Models\KmSettlement;
 use App\Models\ReconciliationRun;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
@@ -73,6 +74,42 @@ class BankReconMatchingService
             $rows[] = self::row('petty_topup', $r->id, $r->date, "Pengisian Kas Kecil — {$pic}", (float) $r->amount, 'keluar');
         }
 
+        // Transfer settlement KM (net) ke rekening ini: yang masih menunggu
+        // rekon (tanpa batas awal periode — transfer bulan lalu yang belum
+        // tercocokkan tetap boleh dicocokkan), plus yang sudah dibukukan
+        // lewat baris koran run ini.
+        $run->loadMissing('bankAccount');
+        $rekening = $run->bankAccount;
+        $runLineIds = $run->bankLines()->pluck('id')->all();
+        $settlements = KmSettlement::query()
+            ->where(function ($q) use ($bankId, $rekening, $end) {
+                $q->where('status', KmSettlement::STATUS_MENUNGGU_REKON)
+                    ->where('settled_at', '<=', "{$end} 23:59:59")
+                    ->where(function ($w) use ($bankId, $rekening) {
+                        $w->where('bank_account_id', $bankId);
+                        // Rekening tujuan tak dikenali saat webhook → boleh
+                        // dicocokkan ke rekening mana pun yang dipakai vihara itu.
+                        if ($rekening !== null) {
+                            $w->orWhere(function ($n) use ($rekening) {
+                                $n->whereNull('bank_account_id')
+                                    ->whereIn('vihara_id', self::viharaPenggunaRekening($rekening));
+                            });
+                        }
+                    });
+            })
+            ->when($runLineIds !== [], fn ($q) => $q->orWhereIn('bank_statement_line_id', $runLineIds))
+            ->get(['id', 'ref', 'net', 'settled_at']);
+        foreach ($settlements as $s) {
+            $rows[] = self::row(
+                BankStatementLine::TIPE_KM_SETTLEMENT,
+                $s->id,
+                $s->settled_at->setTimezone(config('app.timezone'))->toDateString(),
+                "Settlement KM {$s->ref}",
+                (float) $s->net,
+                'masuk',
+            ) + ['ref' => $s->ref];
+        }
+
         // Flag matched: ada baris koran yang menunjuk (matched_type, matched_id).
         $matchedMap = $run->bankLines()
             ->whereNotNull('matched_type')
@@ -124,8 +161,25 @@ class BankReconMatchingService
             $direction = $line->debit > 0 ? 'masuk' : 'keluar';
             $best = null;
 
+            // Settlement KM: dicocokkan lewat KODE GROUP di berita transfer
+            // (+ nominal net harus sama), tanpa jendela tanggal. Tanpa kode,
+            // settlement tidak pernah dicocokkan otomatis — terlalu berisiko
+            // salah menandai donasi settled.
             foreach ($freeRows as $idx => $row) {
-                if (isset($used[$idx]) || $row['direction'] !== $direction) {
+                if (isset($used[$idx]) || $row['type'] !== BankStatementLine::TIPE_KM_SETTLEMENT
+                    || $direction !== 'masuk' || ! self::beritaMemuatKode($line->description, $row['ref'] ?? '')) {
+                    continue;
+                }
+                $diff = abs($lineAmount - (float) $row['amount']);
+                if (self::classify($diff, (float) $row['amount']) === 'cocok') {
+                    $best = ['idx' => $idx, 'diff' => $diff, 'days' => 0, 'status' => 'cocok'];
+                    break;
+                }
+            }
+
+            foreach ($best === null ? $freeRows : [] as $idx => $row) {
+                if (isset($used[$idx]) || $row['direction'] !== $direction
+                    || $row['type'] === BankStatementLine::TIPE_KM_SETTLEMENT) {
                     continue;
                 }
                 $days = (int) round(abs(Carbon::parse($row['date'])->diffInDays($line->date, false)));
@@ -223,7 +277,9 @@ class BankReconMatchingService
                 continue;
             }
             $days = (int) round(abs(Carbon::parse($row['date'])->diffInDays($line->date, false)));
-            if ($days > self::SUGGESTION_WINDOW_DAYS) {
+            $kodeCocok = $row['type'] === BankStatementLine::TIPE_KM_SETTLEMENT
+                && self::beritaMemuatKode($line->description, $row['ref'] ?? '');
+            if ($days > self::SUGGESTION_WINDOW_DAYS && ! $kodeCocok) {
                 continue;
             }
             $sysAmount = (float) $row['amount'];
@@ -235,12 +291,16 @@ class BankReconMatchingService
 
             $exact = $diff <= max(1.0, self::COCOK_PCT * $sysAmount);
             $confidence = match (true) {
+                $kodeCocok && $exact => 'high',
                 $exact && $days <= self::DATE_WINDOW_DAYS => 'high',
                 ($pct <= self::SELISIH_PCT && $days <= self::DATE_WINDOW_DAYS) || $exact => 'medium',
                 default => 'low',
             };
 
             $reasons = [];
+            if ($kodeCocok) {
+                $reasons[] = 'Berita transfer memuat kode ' . $row['ref'];
+            }
             $reasons[] = $exact
                 ? 'Jumlah sama persis'
                 : 'Selisih Rp' . number_format($diff, 0, ',', '.');
@@ -252,7 +312,7 @@ class BankReconMatchingService
                 'days' => $days,
                 'confidence' => $confidence,
                 'reasons' => $reasons,
-                '_sort' => [$diff, $days],
+                '_sort' => [$kodeCocok ? 0 : 1, $diff, $days],
             ];
         }
 
@@ -279,6 +339,30 @@ class BankReconMatchingService
             'matched_type' => $line->matched_type,
             'matched_id' => $line->matched_id,
         ];
+    }
+
+    /**
+     * Berita/deskripsi rekening koran memuat kode group KM? Bandingkan tanpa
+     * spasi, strip, titik, dan huruf besar/kecil — bank sering memotong atau
+     * mengubah format berita ("GRP 2612 001", "grp-2612-001").
+     */
+    public static function beritaMemuatKode(?string $berita, string $kode): bool
+    {
+        $norm = fn (string $v) => strtoupper(preg_replace('/[^A-Za-z0-9]+/', '', $v));
+        $kode = $norm($kode);
+
+        return $kode !== '' && str_contains($norm((string) $berita), $kode);
+    }
+
+    /** Vihara yang boleh memakai rekening ini (pivot kosong = semua vihara yayasannya). */
+    private static function viharaPenggunaRekening(\App\Models\ViharaBankAccount $rekening): array
+    {
+        $pengguna = $rekening->viharas()->pluck('viharas.id')->all();
+        if ($pengguna !== []) {
+            return $pengguna;
+        }
+
+        return DB::table('viharas')->where('entity_id', $rekening->entity_id)->pluck('id')->all();
     }
 
     /** 'cocok' | 'selisih' | null (tolak). */

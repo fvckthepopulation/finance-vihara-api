@@ -17,7 +17,13 @@ class BankStatementLine extends Model
     protected $table = 'bank_statement_lines';
 
     /** Dokumen sistem yang bisa di-match ke baris rekening koran. */
-    public const MATCHED_TYPES = ['penerimaan', 'pembayaran', 'petty_topup'];
+    public const MATCHED_TYPES = ['penerimaan', 'pembayaran', 'petty_topup', self::TIPE_KM_SETTLEMENT];
+
+    /**
+     * Transfer settlement dari KalyanaMitta (km_settlements). Jurnalnya baru
+     * dibuat saat rekonsiliasi diselesaikan — lihat KmSettlementPosting.
+     */
+    public const TIPE_KM_SETTLEMENT = 'km_settlement';
 
     /**
      * Penanda baris setoran kas tunai (FV-52) — bukan dokumen sistem, jadi

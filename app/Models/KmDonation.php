@@ -10,8 +10,9 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 /**
  * Donasi paid dari KM Finance (KalyanaMitta) — diterima via webhook
  * POST /api/webhooks/km/donations/paid. Setiap baris auto-membuat satu
- * penerimaan posted (Dr 1160 PG Clearing / Kr 4xxx). Status berpindah
- * paid → settled saat KM mengirim webhook settlement.
+ * penerimaan posted (Dr 1160 PG Clearing (KM) / Kr 4xxx).
+ * Status: paid (uang masih di KM) → ditransfer (KM sudah settle, menunggu
+ * rekonsiliasi vihara) → settled (transfernya cocok di rekening koran).
  */
 #[Fillable([
     'km_donation_id', 'ref', 'vihara_id', 'category', 'name', 'donor_name',
@@ -19,6 +20,16 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 ])]
 class KmDonation extends Model
 {
+    public const STATUS_PAID = 'paid';
+    public const STATUS_DITRANSFER = 'ditransfer';
+    public const STATUS_SETTLED = 'settled';
+
+    public const STATUS_LABELS = [
+        self::STATUS_PAID => 'Di KalyanaMitta',
+        self::STATUS_DITRANSFER => 'Ditransfer KM',
+        self::STATUS_SETTLED => 'Settled',
+    ];
+
     use SerializesDatesInAppTimezone;
 
     protected function casts(): array

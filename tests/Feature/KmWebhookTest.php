@@ -7,16 +7,23 @@ use App\Models\KmDonation;
 use App\Models\KmSettlement;
 use App\Models\Pembayaran;
 use App\Models\Penerimaan;
+use App\Models\User;
 use Database\Seeders\BaselineEntityCoaSeeder;
+use Database\Seeders\RbacSeeder;
 use Database\Seeders\TransactionNameSeeder;
 use Database\Seeders\ViharaBankAccountSeeder;
 use Database\Seeders\ViharaSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
+use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 
 /**
- * Webhook KM Finance (Phase 7). Jalan di sqlite :memory: (phpunit.xml) —
- * tidak menyentuh DB pgsql dev.
+ * Webhook KM Finance (Phase 7) + settlement lewat rekonsiliasi bank.
+ *
+ * Migrasinya khusus Postgres, jadi jalankan dengan DB tes terpisah, mis.
+ * DB_CONNECTION=pgsql DB_DATABASE=vihara_finance_test php artisan test.
+ * JANGAN arahkan ke DB dev — RefreshDatabase mengosongkannya.
  */
 class KmWebhookTest extends TestCase
 {
@@ -33,7 +40,41 @@ class KmWebhookTest extends TestCase
             ViharaSeeder::class,
             TransactionNameSeeder::class,
             ViharaBankAccountSeeder::class,
+            RbacSeeder::class,
         ]);
+    }
+
+    private function loginAdmin(): void
+    {
+        Sanctum::actingAs(User::where('email', 'admin@vihara.test')->firstOrFail());
+    }
+
+    private function saldo1160(): float
+    {
+        return (float) DB::table('journal_lines')->where('account_code', '1160')
+            ->selectRaw('COALESCE(SUM(debit - credit),0) s')->value('s');
+    }
+
+    /** Rekonsiliasi rekening tujuan settlement + satu baris koran uang masuk. */
+    private function runDenganBarisKoran(KmSettlement $settlement, string $berita, float $nominal, string $tanggal = '2026-07-16'): array
+    {
+        $this->loginAdmin();
+        $run = $this->postJson('/api/reconciliation', [
+            'bank_account_id' => $settlement->bank_account_id,
+            'period_month' => substr($tanggal, 0, 7),
+        ])->assertStatus(201)->json();
+        $runId = $run['id'] ?? $run['data']['id'];
+
+        $this->postJson("/api/reconciliation/{$runId}/lines", [
+            'date' => $tanggal,
+            'description' => $berita,
+            'direction' => 'masuk',
+            'amount' => $nominal,
+        ])->assertSuccessful();
+
+        $lineId = (int) DB::table('bank_statement_lines')->where('reconciliation_run_id', $runId)->max('id');
+
+        return [$runId, $lineId];
     }
 
     private function headers(): array
@@ -120,7 +161,7 @@ class KmWebhookTest extends TestCase
         $this->assertNull($p2->name, 'Nama tak terdaftar tidak boleh masuk penerimaan.name');
         $this->assertSame('Donasi QRIS Random', KmDonation::where('km_donation_id', 124)->value('name'));
 
-        // 3. Settlement kedua donasi: gross 750.000, komisi 10.000, net 740.000.
+        // 3. KM settle kedua donasi: gross 750.000, komisi 10.000, net 740.000.
         $res3 = $this->postJson('/api/webhooks/km/settlements', ['settlement' => [
             'ref' => 'KM-STL-260715-VVG-01',
             'vihara_code' => 'VVG',
@@ -132,10 +173,45 @@ class KmWebhookTest extends TestCase
             'km_donation_ids' => [123, 124],
         ]], $this->headers())
             ->assertStatus(201)
-            ->assertJson(['donations_settled' => 2, 'bank_matched' => true]);
+            ->assertJson([
+                'status' => 'menunggu_rekon',
+                'donations_ditransfer' => 2,
+                'bank_matched' => true,
+                'journal_entry_id' => null,
+                'komisi_pembayaran_id' => null,
+            ]);
+
+        // Belum ada jurnal: uang belum terlihat di rekening koran vihara.
+        $settlement = KmSettlement::findOrFail($res3->json('settlement_id'));
+        $this->assertSame('menunggu_rekon', $settlement->status);
+        $this->assertSame(2, $settlement->donations()->count());
+        $this->assertSame(2, KmDonation::where('status', 'ditransfer')->count());
+        $this->assertSame(0, Pembayaran::count());
+        $this->assertSame(2, JournalEntry::count());
+        $this->assertEqualsWithDelta(750000, $this->saldo1160(), 0.001);
+
+        // 4. Rekening koran: berita memuat kode group (format bank berbeda).
+        [$runId, $lineId] = $this->runDenganBarisKoran($settlement, 'TRSF E-BANKING CR km stl 260715 vvg 01 KALYANAMITTA', 740000);
+
+        $this->postJson("/api/reconciliation/{$runId}/apply-matches")->assertSuccessful();
+        $line = DB::table('bank_statement_lines')->find($lineId);
+        $this->assertSame('km_settlement', $line->matched_type);
+        $this->assertSame($settlement->id, (int) $line->matched_id);
+
+        // Dicocokkan saja belum menjurnal — masih bisa dibatalkan.
+        $this->assertSame(2, JournalEntry::count());
+        $this->assertSame('menunggu_rekon', $settlement->fresh()->status);
+
+        // 5. Rekonsiliasi diselesaikan → jurnal komisi + uang masuk, donasi settled.
+        $this->postJson("/api/reconciliation/{$runId}/complete", [])->assertSuccessful();
+
+        $settlement->refresh();
+        $this->assertSame('settled', $settlement->status);
+        $this->assertSame($lineId, (int) $settlement->bank_statement_line_id);
+        $this->assertNotNull($settlement->reconciled_at);
 
         // JE komisi: Dr 7140 / Kr 1160 (10.000) via pembayaran komisi_platform.
-        $pembayaran = Pembayaran::findOrFail($res3->json('komisi_pembayaran_id'));
+        $pembayaran = Pembayaran::findOrFail($settlement->komisi_pembayaran_id);
         $this->assertSame('komisi_platform', $pembayaran->category);
         $this->assertSame('posted', $pembayaran->status);
         $this->assertSame('KalyanaMitta', $pembayaran->payee_name);
@@ -143,23 +219,57 @@ class KmWebhookTest extends TestCase
         $this->assertEqualsWithDelta(10000, (float) $komisiLines['7140']->debit, 0.001);
         $this->assertEqualsWithDelta(10000, (float) $komisiLines['1160']->credit, 0.001);
 
-        // JE net transfer: Dr 1130 / Kr 1160 (740.000), reference km_settlement.
-        $netJe = JournalEntry::with('lines')->findOrFail($res3->json('journal_entry_id'));
+        // JE uang masuk: Dr 1130 / Kr 1160 (740.000), bertanggal rekening koran.
+        $netJe = JournalEntry::with('lines')->findOrFail($settlement->journal_entry_id);
         $this->assertSame('km_settlement', $netJe->reference_type);
+        $this->assertSame('2026-07-16', $netJe->entry_date->toDateString());
         $netLines = $netJe->lines->keyBy('account_code');
         $this->assertEqualsWithDelta(740000, (float) $netLines['1130']->debit, 0.001);
         $this->assertEqualsWithDelta(740000, (float) $netLines['1160']->credit, 0.001);
 
-        // Donasi jadi settled + terhubung settlement.
-        $settlement = KmSettlement::findOrFail($res3->json('settlement_id'));
-        $this->assertSame(2, $settlement->donations()->count());
         $this->assertSame(2, KmDonation::where('status', 'settled')->count());
         $this->assertNotNull(KmDonation::where('km_donation_id', 123)->value('settled_at'));
 
-        // Saldo 1160 dari jurnal: 750.000 masuk − 10.000 komisi − 740.000 net = 0.
-        $saldo1160 = \DB::table('journal_lines')->where('account_code', '1160')
-            ->selectRaw('COALESCE(SUM(debit - credit),0) s')->value('s');
-        $this->assertEqualsWithDelta(0, (float) $saldo1160, 0.001);
+        // Saldo 1160: 750.000 masuk − 10.000 komisi − 740.000 net = 0.
+        $this->assertEqualsWithDelta(0, $this->saldo1160(), 0.001);
+    }
+
+    public function test_settlement_without_group_code_is_not_auto_matched(): void
+    {
+        $this->postJson('/api/webhooks/km/donations/paid', $this->donationPayload(), $this->headers())->assertStatus(201);
+        $res = $this->postJson('/api/webhooks/km/settlements', ['settlement' => [
+            'ref' => 'KM-STL-260715-VVG-07',
+            'vihara_code' => 'VVG',
+            'bank_account_number' => '6280-3488-88',
+            'gross' => 500000, 'komisi' => 5000, 'net' => 495000,
+            'settled_at' => '2026-07-15T17:00:00+07:00',
+            'km_donation_ids' => [123],
+        ]], $this->headers())->assertStatus(201);
+        $settlement = KmSettlement::findOrFail($res->json('settlement_id'));
+
+        // Nominal & tanggal pas, tapi berita tanpa kode group → tidak dicocokkan otomatis.
+        [$runId, $lineId] = $this->runDenganBarisKoran($settlement, 'TRSF KALYANAMITTA', 495000, '2026-07-15');
+        $this->postJson("/api/reconciliation/{$runId}/apply-matches")->assertSuccessful();
+        $this->assertNull(DB::table('bank_statement_lines')->where('id', $lineId)->value('matched_type'));
+
+        // Match manual dengan nominal berbeda ditolak.
+        DB::table('bank_statement_lines')->where('id', $lineId)->update(['debit' => 490000]);
+        $this->postJson("/api/reconciliation/{$runId}/match", [
+            'line_id' => $lineId, 'matched_type' => 'km_settlement', 'matched_id' => $settlement->id,
+        ])->assertStatus(422);
+
+        // Nominal pas → match manual boleh; dibatalkan sebelum selesai → tanpa jejak.
+        DB::table('bank_statement_lines')->where('id', $lineId)->update(['debit' => 495000]);
+        $this->postJson("/api/reconciliation/{$runId}/match", [
+            'line_id' => $lineId, 'matched_type' => 'km_settlement', 'matched_id' => $settlement->id,
+        ])->assertSuccessful();
+        $this->postJson("/api/reconciliation/{$runId}/unmatch", ['line_id' => $lineId])->assertSuccessful();
+        $this->postJson("/api/reconciliation/{$runId}/complete", [])->assertSuccessful();
+
+        $this->assertSame('menunggu_rekon', $settlement->fresh()->status);
+        $this->assertSame('ditransfer', KmDonation::where('km_donation_id', 123)->value('status'));
+        $this->assertSame(0, Pembayaran::count());
+        $this->assertEqualsWithDelta(500000, $this->saldo1160(), 0.001);
     }
 
     // ------------------------------------------------------------------
@@ -197,9 +307,9 @@ class KmWebhookTest extends TestCase
             ]);
 
         $this->assertSame(1, KmSettlement::count());
-        $this->assertSame(1, Pembayaran::count());
-        // Hanya 3 JE: donasi + komisi + net (retry tidak menggandakan).
-        $this->assertSame(3, JournalEntry::count());
+        // Settlement belum berjurnal sampai direkonsiliasi: hanya JE donasi.
+        $this->assertSame(0, Pembayaran::count());
+        $this->assertSame(1, JournalEntry::count());
     }
 
     // ------------------------------------------------------------------
@@ -305,7 +415,7 @@ class KmWebhookTest extends TestCase
             ->assertStatus(201)
             ->assertJson(['bank_matched' => false]);
 
-        // Fallback rekening aktif pertama VVG — tetap tercatat.
-        $this->assertNotNull(KmSettlement::findOrFail($res->json('settlement_id'))->bank_account_id);
+        // Rekening tujuan belum diketahui — ditentukan saat dicocokkan di rekonsiliasi.
+        $this->assertNull(KmSettlement::findOrFail($res->json('settlement_id'))->bank_account_id);
     }
 }

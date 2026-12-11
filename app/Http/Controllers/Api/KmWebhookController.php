@@ -5,14 +5,13 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\Entity;
 use App\Models\JournalEntry;
-use App\Models\JournalLine;
 use App\Models\KmDonation;
 use App\Models\KmSettlement;
-use App\Models\Pembayaran;
 use App\Models\Penerimaan;
 use App\Models\TransactionName;
 use App\Models\Vihara;
 use App\Models\ViharaBankAccount;
+use App\Services\KmSettlementPosting;
 use App\Services\PeriodLockService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
@@ -27,10 +26,13 @@ use Illuminate\Validation\Rule;
  *
  * 1. POST /api/webhooks/km/donations/paid — donasi dibayar di KM.
  *    Membuat km_donations + penerimaan posted (method auto_credit,
- *    Dr 1160 PG Clearing / Kr 4110 (TP) atau 4120 (DP) — donasi via KM).
- * 2. POST /api/webhooks/km/settlements — payout PG ke rekening vihara.
- *    Membuat km_settlements + pembayaran komisi posted (Dr 7140 / Kr 1160)
- *    + JE transfer net (Dr 1130 bank / Kr 1160), lalu menandai donasi settled.
+ *    Dr 1160 PG Clearing (KM) / Kr 4110 (TP) atau 4120 (DP) — donasi via KM).
+ * 2. POST /api/webhooks/km/settlements — KM sudah mentransfer net ke
+ *    rekening vihara. Membuat km_settlements berstatus menunggu_rekon dan
+ *    menandai donasinya `ditransfer` — TANPA jurnal. Jurnal komisi
+ *    (Dr 7140 / Kr 1160) + uang masuk (Dr rekening / Kr 1160) dibuat saat
+ *    rekonsiliasi bank yang mencocokkan transfernya (berita = kode group)
+ *    diselesaikan; baru di situ donasi menjadi settled.
  *
  * Keduanya idempotent (unique km_donation_id / ref) — retry aman.
  * Dokumen kontrak: docs/km-webhook-spec.md.
@@ -185,7 +187,6 @@ class KmWebhookController extends Controller
         }
 
         $vihara = Vihara::where('code', $data['vihara_code'])->firstOrFail();
-        $entityId = (int) Entity::query()->value('id');
         $ids = array_values(array_unique(array_map('intval', $data['km_donation_ids'])));
 
         $donations = KmDonation::query()->whereIn('km_donation_id', $ids)->get();
@@ -199,9 +200,9 @@ class KmWebhookController extends Controller
         if ($foreign->isNotEmpty()) {
             return $this->unprocessable('settlement.km_donation_ids', 'Donasi bukan milik vihara ' . $vihara->code . ': ' . $foreign->implode(', ') . '.');
         }
-        $notPaid = $donations->where('status', '!=', 'paid')->pluck('km_donation_id');
+        $notPaid = $donations->where('status', '!=', KmDonation::STATUS_PAID)->pluck('km_donation_id');
         if ($notPaid->isNotEmpty()) {
-            return $this->unprocessable('settlement.km_donation_ids', 'Donasi sudah settled sebelumnya: ' . $notPaid->implode(', ') . '.');
+            return $this->unprocessable('settlement.km_donation_ids', 'Donasi sudah masuk settlement lain: ' . $notPaid->implode(', ') . '.');
         }
 
         // Konsistensi angka: gross = Σ amount donasi; net = gross − komisi.
@@ -214,19 +215,21 @@ class KmWebhookController extends Controller
         }
 
         // Rekening tujuan payout: cocokkan digit-only ke master rekening
-        // vihara; tidak ketemu → fallback rekening aktif pertama.
+        // vihara; tidak ketemu → fallback rekening aktif pertama. Ini hanya
+        // rekening YANG DIHARAPKAN — rekening sebenarnya ditentukan saat
+        // transfernya dicocokkan di rekonsiliasi.
         $bank = $this->matchBankAccount($vihara, $data['bank_account_number'] ?? null);
         $bankMatched = $bank['matched'];
         $bankAccount = $bank['account'];
 
         $settledAt = Carbon::parse($data['settled_at']);
-        $bookDate = $settledAt->copy()->setTimezone(config('app.timezone'))->toDateString();
-        PeriodLockService::guard($entityId, $bookDate, 'settlement.settled_at');
-
         $komisi = round((float) $data['komisi'], 2);
         $net = round((float) $data['net'], 2);
 
-        $settlement = DB::transaction(function () use ($data, $vihara, $entityId, $donations, $bankAccount, $settledAt, $bookDate, $komisi, $net) {
+        // Belum ada jurnal di sini: vihara baru mengakui uang masuk setelah
+        // transfernya terlihat di rekening koran dan direkonsiliasi
+        // (lihat ReconciliationController::complete → KmSettlementPosting).
+        $settlement = DB::transaction(function () use ($data, $vihara, $donations, $bankAccount, $settledAt, $komisi, $net) {
             $settlement = KmSettlement::create([
                 'ref' => $data['ref'],
                 'vihara_id' => $vihara->id,
@@ -234,76 +237,12 @@ class KmWebhookController extends Controller
                 'gross' => $data['gross'],
                 'komisi' => $komisi,
                 'net' => $net,
+                'status' => KmSettlement::STATUS_MENUNGGU_REKON,
                 'settled_at' => $settledAt,
             ]);
 
-            // 1. Komisi platform → pembayaran posted Dr 7140 / Kr 1160.
-            $pembayaranId = null;
-            if ($komisi > 0) {
-                $desc = "Komisi KM settlement {$data['ref']} — {$donations->count()} donasi";
-                $pembayaran = Pembayaran::create([
-                    'code' => $this->nextPembayaranCode(),
-                    'date' => $bookDate,
-                    'method' => 'auto_debit',
-                    'source_account_code' => '1160',
-                    'category' => 'komisi_platform',
-                    'entity_id' => $entityId,
-                    'vihara_id' => $vihara->id,
-                    'payee_name' => 'KalyanaMitta',
-                    'debit_account_code' => Pembayaran::CATEGORIES['komisi_platform']['default_debit'],
-                    'reference' => $data['ref'],
-                    'amount' => $komisi,
-                    'description' => $desc,
-                    'status' => 'draft',
-                    'created_by_user_id' => null,
-                ]);
-                $journal = $this->postJournal(
-                    entityId: $entityId,
-                    viharaId: $vihara->id,
-                    entryDate: $bookDate,
-                    referenceType: 'pembayaran',
-                    referenceId: $pembayaran->id,
-                    description: "Pembayaran {$pembayaran->code} — {$desc}",
-                    debitCode: $pembayaran->debit_account_code,
-                    creditCode: '1160',
-                    amount: $komisi,
-                );
-                $pembayaran->update([
-                    'status' => 'posted',
-                    'posted_at' => now(),
-                    'posted_by_user_id' => null,
-                    'journal_entry_id' => $journal->id,
-                ]);
-                $pembayaranId = $pembayaran->id;
-            }
-
-            // 2. Transfer net PG → bank vihara: JE Dr 1130 (coa rekening) / Kr 1160.
-            $netJournalId = null;
-            if ($net > 0) {
-                $bankLabel = $bankAccount?->label() ?? 'Bank Donasi';
-                $netJournal = $this->postJournal(
-                    entityId: $entityId,
-                    viharaId: $vihara->id,
-                    entryDate: $bookDate,
-                    referenceType: 'km_settlement',
-                    referenceId: $settlement->id,
-                    description: "Settlement KM {$data['ref']} → {$bankLabel}",
-                    debitCode: $bankAccount?->coa_account_code ?? '1130',
-                    creditCode: '1160',
-                    amount: $net,
-                );
-                $netJournalId = $netJournal->id;
-            }
-
-            $settlement->update([
-                'journal_entry_id' => $netJournalId,
-                'komisi_pembayaran_id' => $pembayaranId,
-            ]);
-
-            // 3. Tandai donasi settled.
             KmDonation::whereIn('id', $donations->pluck('id'))->update([
-                'status' => 'settled',
-                'settled_at' => $settledAt,
+                'status' => KmDonation::STATUS_DITRANSFER,
                 'settlement_id' => $settlement->id,
                 'updated_at' => now(),
             ]);
@@ -313,9 +252,10 @@ class KmWebhookController extends Controller
 
         return response()->json([
             'settlement_id' => $settlement->id,
-            'journal_entry_id' => $settlement->journal_entry_id,
-            'komisi_pembayaran_id' => $settlement->komisi_pembayaran_id,
-            'donations_settled' => $donations->count(),
+            'status' => $settlement->status,
+            'journal_entry_id' => null,
+            'komisi_pembayaran_id' => null,
+            'donations_ditransfer' => $donations->count(),
             'bank_matched' => $bankMatched,
         ], 201);
     }
@@ -323,29 +263,30 @@ class KmWebhookController extends Controller
     // ------------------------------------------------------------------
 
     /**
-     * Cocokkan nomor rekening payload ke master vihara_bank_accounts
-     * (perbandingan digit-only, "6280-3488-88" == "628034888 8").
-     * Tidak ketemu / tidak dikirim → fallback rekening aktif pertama.
+     * Cocokkan nomor rekening payload ke rekening yang boleh dipakai vihara
+     * itu (milik yayasannya, FV-36) — perbandingan digit-only,
+     * "6280-3488-88" == "628034888 8".
+     *
+     * Tidak ketemu / tidak dikirim → null: rekening tujuan belum diketahui,
+     * dan transfernya boleh dicocokkan di rekonsiliasi rekening mana pun yang
+     * dipakai vihara itu (lihat BankReconMatchingService::systemRows).
      *
      * @return array{matched: bool, account: ?ViharaBankAccount}
      */
     private function matchBankAccount(Vihara $vihara, ?string $number): array
     {
-        $accounts = ViharaBankAccount::query()
-            ->where('vihara_id', $vihara->id)
-            ->orderByDesc('active')->orderBy('id')
-            ->get();
-
         $digits = $number !== null ? preg_replace('/\D+/', '', $number) : '';
-        if ($digits !== '') {
-            foreach ($accounts as $account) {
-                if (preg_replace('/\D+/', '', (string) $account->account_number) === $digits) {
-                    return ['matched' => true, 'account' => $account];
-                }
-            }
+        if ($digits === '') {
+            return ['matched' => false, 'account' => null];
         }
 
-        return ['matched' => false, 'account' => $accounts->firstWhere('active', true)];
+        $account = ViharaBankAccount::query()
+            ->usableByVihara($vihara->id)
+            ->orderByDesc('active')->orderBy('id')
+            ->get()
+            ->first(fn (ViharaBankAccount $a) => preg_replace('/\D+/', '', (string) $a->account_number) === $digits);
+
+        return ['matched' => $account !== null, 'account' => $account];
     }
 
     /** JE posted 2 baris (Dr/Kr) — dibuat sistem, posted_by_user_id null. */
@@ -360,34 +301,10 @@ class KmWebhookController extends Controller
         string $creditCode,
         float $amount,
     ): JournalEntry {
-        $journal = JournalEntry::create([
-            'entity_id' => $entityId,
-            'vihara_id' => $viharaId,
-            'entry_date' => $entryDate,
-            'reference_type' => $referenceType,
-            'reference_id' => $referenceId,
-            'description' => $description,
-            'total_debit' => $amount,
-            'total_credit' => $amount,
-            'posted_at' => now(),
-            'posted_by_user_id' => null,
-        ]);
-        JournalLine::create([
-            'journal_entry_id' => $journal->id,
-            'account_code' => $debitCode,
-            'debit' => $amount,
-            'credit' => 0,
-            'description' => $description,
-        ]);
-        JournalLine::create([
-            'journal_entry_id' => $journal->id,
-            'account_code' => $creditCode,
-            'debit' => 0,
-            'credit' => $amount,
-            'description' => $description,
-        ]);
-
-        return $journal;
+        return KmSettlementPosting::postJournal(
+            $entityId, $viharaId, $entryDate, $referenceType, $referenceId,
+            $description, $debitCode, $creditCode, $amount,
+        );
     }
 
     private function unprocessable(string $field, string $message): JsonResponse
@@ -403,16 +320,6 @@ class KmWebhookController extends Controller
     {
         $prefix = 'RCV-' . now()->format('ym');
         $last = Penerimaan::query()->where('code', 'like', "$prefix%")->orderByDesc('id')->value('code');
-        $n = $last ? ((int) substr($last, -3)) + 1 : 1;
-
-        return $prefix . str_pad((string) $n, 3, '0', STR_PAD_LEFT);
-    }
-
-    /** Sama dengan PembayaranController::nextCode — PAY-YYMMNNN. */
-    private function nextPembayaranCode(): string
-    {
-        $prefix = 'PAY-' . now()->format('ym');
-        $last = Pembayaran::query()->where('code', 'like', "$prefix%")->orderByDesc('id')->value('code');
         $n = $last ? ((int) substr($last, -3)) + 1 : 1;
 
         return $prefix . str_pad((string) $n, 3, '0', STR_PAD_LEFT);

@@ -8,6 +8,7 @@ use App\Models\KmSettlement;
 use App\Models\Pembayaran;
 use App\Models\Penerimaan;
 use App\Models\User;
+use App\Models\Vihara;
 use Database\Seeders\BaselineEntityCoaSeeder;
 use Database\Seeders\RbacSeeder;
 use Database\Seeders\TransactionNameSeeder;
@@ -417,5 +418,133 @@ class KmWebhookTest extends TestCase
 
         // Rekening tujuan belum diketahui — ditentukan saat dicocokkan di rekonsiliasi.
         $this->assertNull(KmSettlement::findOrFail($res->json('settlement_id'))->bank_account_id);
+    }
+
+    // ------------------------------------------------------------------
+    // Vihara dikenali lewat ULID KM (vihara_ulid)
+    // ------------------------------------------------------------------
+
+    private const ULID_A = '01KGRXPVEFPF1NHZ37505ZG3RD';
+    private const ULID_B = '01KH81NNMBMH94GEB0BRRCMCMA';
+
+    public function test_donation_is_matched_by_km_ulid_and_ignores_km_code(): void
+    {
+        $vbm = Vihara::where('code', 'VBM')->firstOrFail();
+        $vbm->update(['km_ulid' => self::ULID_A]);
+
+        // KM menomori sendiri: kode V-001 di KM bukan VBM, tapi ULID-nya VBM.
+        $res = $this->postJson('/api/webhooks/km/donations/paid', $this->donationPayload([
+            'vihara_ulid' => self::ULID_A,
+            'vihara_code' => 'VVG',
+            'vihara_name' => 'Nama di KM boleh beda',
+        ]), $this->headers())
+            ->assertStatus(201)
+            ->assertJson(['vihara_code' => 'VBM', 'vihara_registered' => false]);
+
+        $this->assertSame($vbm->id, KmDonation::firstOrFail()->vihara_id);
+        $this->assertSame($vbm->id, Penerimaan::findOrFail($res->json('penerimaan_id'))->vihara_id);
+    }
+
+    public function test_unknown_ulid_with_same_code_and_name_links_existing_vihara(): void
+    {
+        $jumlahVihara = Vihara::count();
+
+        $this->postJson('/api/webhooks/km/donations/paid', $this->donationPayload([
+            'vihara_ulid' => strtolower(self::ULID_A),
+            'vihara_code' => 'VVG',
+            'vihara_name' => 'vihāra  vipassanā giriratana',
+        ]), $this->headers())
+            ->assertStatus(201)
+            ->assertJson(['vihara_code' => 'VVG', 'vihara_registered' => false]);
+
+        $this->assertSame(self::ULID_A, Vihara::where('code', 'VVG')->value('km_ulid'));
+        $this->assertSame($jumlahVihara, Vihara::count()); // tak ada vihara baru
+    }
+
+    public function test_unknown_ulid_with_same_code_but_other_name_registers_new_vihara(): void
+    {
+        // Kasus bentrok: "VVG" di KM ternyata organisasi lain.
+        $res = $this->postJson('/api/webhooks/km/donations/paid', $this->donationPayload([
+            'vihara_ulid' => self::ULID_B,
+            'vihara_code' => 'VVG',
+            'vihara_name' => 'Vihāra Dhammacakkhu',
+        ]), $this->headers())
+            ->assertStatus(201)
+            ->assertJson(['vihara_registered' => true]);
+
+        $baru = Vihara::where('km_ulid', self::ULID_B)->firstOrFail();
+        $this->assertSame('Vihāra Dhammacakkhu', $baru->name);
+        $this->assertSame($res->json('vihara_code'), $baru->code);
+        $this->assertStringStartsWith('V-', $baru->code);
+        $this->assertNull($baru->verified_at);
+        $this->assertTrue($baru->active);
+        $this->assertNotNull($baru->entity_id);
+        $this->assertNull(Vihara::where('code', 'VVG')->value('km_ulid'));
+
+        $donasi = KmDonation::firstOrFail();
+        $this->assertSame($baru->id, $donasi->vihara_id);
+        $penerimaan = Penerimaan::findOrFail($donasi->penerimaan_id);
+        $this->assertSame($baru->id, $penerimaan->vihara_id);
+        $this->assertSame($baru->entity_id, $penerimaan->entity_id);
+
+        // Donasi kedua dari ULID yang sama memakai vihara yang sama.
+        $this->postJson('/api/webhooks/km/donations/paid', $this->donationPayload([
+            'km_donation_id' => 124, 'ref' => 'KM-DON-26071502',
+            'vihara_ulid' => self::ULID_B, 'vihara_code' => 'V-002', 'vihara_name' => 'Vihāra Dhammacakkhu',
+        ]), $this->headers())
+            ->assertStatus(201)
+            ->assertJson(['vihara_code' => $baru->code, 'vihara_registered' => false]);
+        $this->assertSame(1, Vihara::where('km_ulid', self::ULID_B)->count());
+    }
+
+    public function test_settlement_is_matched_by_km_ulid(): void
+    {
+        $vvg = Vihara::where('code', 'VVG')->firstOrFail();
+        $vvg->update(['km_ulid' => self::ULID_A]);
+
+        $this->postJson('/api/webhooks/km/donations/paid', $this->donationPayload([
+            'vihara_ulid' => self::ULID_A, 'vihara_code' => 'V-009',
+        ]), $this->headers())->assertStatus(201);
+
+        $res = $this->postJson('/api/webhooks/km/settlements', ['settlement' => [
+            'ref' => 'GRP-26120001',
+            'vihara_ulid' => self::ULID_A,
+            'vihara_code' => 'V-009',
+            'gross' => 500000,
+            'komisi' => 5000,
+            'net' => 495000,
+            'settled_at' => '2026-07-15T17:00:00+07:00',
+            'km_donation_ids' => [123],
+        ]], $this->headers())->assertStatus(201);
+
+        $this->assertSame($vvg->id, KmSettlement::findOrFail($res->json('settlement_id'))->vihara_id);
+    }
+
+    public function test_invalid_ulid_is_rejected(): void
+    {
+        $this->postJson('/api/webhooks/km/donations/paid', $this->donationPayload([
+            'vihara_ulid' => 'bukan-ulid',
+        ]), $this->headers())
+            ->assertStatus(422)
+            ->assertJsonValidationErrors(['donation.vihara_ulid']);
+
+        $this->assertSame(0, KmDonation::count());
+    }
+
+    public function test_master_vihara_km_ulid_is_unique_and_uppercased(): void
+    {
+        $this->loginAdmin();
+        $vvg = Vihara::where('code', 'VVG')->firstOrFail();
+        $vbm = Vihara::where('code', 'VBM')->firstOrFail();
+
+        $this->patchJson("/api/viharas/{$vvg->id}", ['km_ulid' => strtolower(self::ULID_A)])
+            ->assertOk()->assertJson(['km_ulid' => self::ULID_A]);
+
+        $this->patchJson("/api/viharas/{$vbm->id}", ['km_ulid' => self::ULID_A])
+            ->assertStatus(422)->assertJsonValidationErrors(['km_ulid']);
+
+        // Kosongkan = lepas tautan.
+        $this->patchJson("/api/viharas/{$vvg->id}", ['km_ulid' => ''])
+            ->assertOk()->assertJson(['km_ulid' => null]);
     }
 }

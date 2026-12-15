@@ -12,6 +12,7 @@ use App\Models\TransactionName;
 use App\Models\Vihara;
 use App\Models\ViharaBankAccount;
 use App\Services\KmSettlementPosting;
+use App\Services\KmViharaResolver;
 use App\Services\PeriodLockService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
@@ -50,7 +51,9 @@ class KmWebhookController extends Controller
             'donation' => ['required', 'array'],
             'donation.km_donation_id' => ['required', 'integer', 'min:1'],
             'donation.ref' => ['required', 'string', 'max:100'],
-            'donation.vihara_code' => ['required', 'string', Rule::exists('viharas', 'code')],
+            'donation.vihara_ulid' => ['sometimes', 'nullable', 'string', 'regex:/^[0-9A-HJKMNP-TV-Z]{26}$/i'],
+            'donation.vihara_code' => ['required_without:donation.vihara_ulid', 'nullable', 'string', 'max:50'],
+            'donation.vihara_name' => ['sometimes', 'nullable', 'string', 'max:255'],
             'donation.category' => ['required', 'string', Rule::in(self::ALLOWED_CATEGORIES)],
             'donation.name' => ['sometimes', 'nullable', 'string', 'max:255'],
             'donation.donor_name' => ['sometimes', 'nullable', 'string', 'max:255'],
@@ -71,8 +74,13 @@ class KmWebhookController extends Controller
             ]);
         }
 
-        $vihara = Vihara::where('code', $data['vihara_code'])->firstOrFail();
-        $entityId = (int) Entity::query()->value('id');
+        $resolved = KmViharaResolver::resolve($data['vihara_ulid'] ?? null, $data['vihara_code'] ?? null, $data['vihara_name'] ?? null);
+        $vihara = $resolved['vihara'];
+        if (! $vihara) {
+            return $this->unprocessable('donation.vihara_code', 'Vihara tidak terdaftar di Vihara Finance.');
+        }
+        // Jurnal & penerimaan masuk buku yayasan milik vihara itu.
+        $entityId = (int) ($vihara->entity_id ?? Entity::query()->orderBy('id')->value('id'));
 
         // Nama transaksi divalidasi terhadap master transaction_names untuk
         // kategori tsb. Tidak match → donasi tetap diterima; nama raw
@@ -157,6 +165,8 @@ class KmWebhookController extends Controller
             'penerimaan_id' => $donation->penerimaan_id,
             'journal_entry_id' => $donation->penerimaan->journal_entry_id,
             'name_matched' => $nameMatched,
+            'vihara_code' => $vihara->code,
+            'vihara_registered' => $resolved['registered'],
         ], 201);
     }
 
@@ -165,7 +175,9 @@ class KmWebhookController extends Controller
         $data = $request->validate([
             'settlement' => ['required', 'array'],
             'settlement.ref' => ['required', 'string', 'max:100'],
-            'settlement.vihara_code' => ['required', 'string', Rule::exists('viharas', 'code')],
+            'settlement.vihara_ulid' => ['sometimes', 'nullable', 'string', 'regex:/^[0-9A-HJKMNP-TV-Z]{26}$/i'],
+            'settlement.vihara_code' => ['required_without:settlement.vihara_ulid', 'nullable', 'string', 'max:50'],
+            'settlement.vihara_name' => ['sometimes', 'nullable', 'string', 'max:255'],
             'settlement.bank_account_number' => ['sometimes', 'nullable', 'string', 'max:50'],
             'settlement.gross' => ['required', 'numeric', 'gt:0'],
             'settlement.komisi' => ['required', 'numeric', 'gte:0'],
@@ -186,7 +198,11 @@ class KmWebhookController extends Controller
             ]);
         }
 
-        $vihara = Vihara::where('code', $data['vihara_code'])->firstOrFail();
+        $resolved = KmViharaResolver::resolve($data['vihara_ulid'] ?? null, $data['vihara_code'] ?? null, $data['vihara_name'] ?? null);
+        $vihara = $resolved['vihara'];
+        if (! $vihara) {
+            return $this->unprocessable('settlement.vihara_code', 'Vihara tidak terdaftar di Vihara Finance.');
+        }
         $ids = array_values(array_unique(array_map('intval', $data['km_donation_ids'])));
 
         $donations = KmDonation::query()->whereIn('km_donation_id', $ids)->get();

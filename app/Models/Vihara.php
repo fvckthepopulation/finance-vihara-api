@@ -9,7 +9,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 #[Fillable([
     'entity_id',
-    'code', 'name', 'address',
+    'code', 'km_ulid', 'name', 'address',
     'contact_pic', 'contact_phone', 'contact_email',
     'bank_name', 'bank_account_number', 'bank_account_holder',
     'npwp', 'active',
@@ -67,6 +67,19 @@ class Vihara extends Model
     public function usableBankAccounts()
     {
         return ViharaBankAccount::query()->usableByVihara($this->id);
+    }
+
+    /**
+     * Kode V-NNN berikutnya (penomoran Vihara Finance sendiri). Kode lain
+     * (VVG, PARIYATTI, …) tidak ikut dihitung.
+     */
+    public static function nextCode(): string
+    {
+        $max = static::query()->where('code', 'like', 'V-%')->pluck('code')
+            ->map(fn (string $c) => ctype_digit(substr($c, 2)) ? (int) substr($c, 2) : 0)
+            ->max() ?? 0;
+
+        return 'V-' . str_pad((string) ($max + 1), 3, '0', STR_PAD_LEFT);
     }
 
     /** PIC pemegang kas kecil vihara. */

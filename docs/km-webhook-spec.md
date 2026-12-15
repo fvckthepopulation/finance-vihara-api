@@ -30,7 +30,30 @@ Accept: application/json
   `{"message": "...", "errors": {"field": ["..."]}}`.
 - Semua timestamp dikirim ISO-8601 dengan offset (mis. `2026-07-15T08:00:00+07:00`).
   Tanggal buku (jurnal) diambil dari tanggal timestamp tsb dalam **Asia/Jakarta**.
-- `vihara_code` adalah kode master vihara di Vihara Finance: `VVG`, `VBM`, `VAD`.
+- **Vihara dikenali lewat `vihara_ulid`** (ULID organisasi di KalyanaMitta =
+  `viharas.ulid` di Finance KM), bukan kode. Kode V-NNN dinomori sendiri oleh
+  Finance KM dan Vihara Finance, jadi kodenya boleh berbeda. Lihat
+  [Pencocokan vihara](#pencocokan-vihara).
+
+## Pencocokan vihara
+
+Field vihara di kedua event: `vihara_ulid`, `vihara_code`, `vihara_name`.
+
+1. `vihara_ulid` sudah tertaut ke sebuah vihara (`viharas.km_ulid`, diisi di
+   Master Vihara) → vihara itu. `vihara_code` diabaikan.
+2. ULID belum tertaut, tapi ada vihara dengan `code` = `vihara_code` **dan**
+   nama sama (`vihara_name`, abaikan besar-kecil & spasi) yang belum tertaut →
+   vihara itu, dan ULID-nya ditautkan otomatis.
+3. Selain itu → **vihara baru didaftarkan otomatis**: kode V-NNN dari
+   penomoran Vihara Finance, nama = `vihara_name`, yayasan pertama, aktif,
+   **belum diverifikasi**. Donasi tetap dicatat; respons memuat
+   `"vihara_registered": true`. Admin lalu merapikan yayasan & memverifikasi
+   di Master Vihara.
+
+Tanpa `vihara_ulid` (payload lama, masa peralihan) → dicari lewat
+`vihara_code` saja; kode tak terdaftar → `422`.
+
+Penerimaan & jurnal dicatat di yayasan (`entity_id`) milik vihara tersebut.
 
 ## Mapping kategori (WAJIB)
 
@@ -64,7 +87,9 @@ Vihara Finance otomatis membuat Penerimaan posted:
   "donation": {
     "km_donation_id": 123,
     "ref": "KM-DON-26071501",
-    "vihara_code": "VVG",
+    "vihara_ulid": "01KGRXPVEFPF1NHZ37505ZG3RD",
+    "vihara_code": "V-001",
+    "vihara_name": "Vihāra Vipassanā Giriratana",
     "category": "dana_bhikkhu",
     "name": "Dana Catupacaya",
     "donor_name": "Bpk. Surya",
@@ -78,7 +103,9 @@ Vihara Finance otomatis membuat Penerimaan posted:
 | ---------------- | --------------- | ------------------------------------------------------------- |
 | `km_donation_id` | integer         | wajib, PK donasi di KM Finance, unik                          |
 | `ref`            | string ≤100     | wajib, referensi unik donasi                                  |
-| `vihara_code`    | string          | wajib, harus kode vihara terdaftar → selain itu `422`         |
+| `vihara_ulid`    | string(26)\|null | ULID organisasi KM — kunci pencocokan vihara (disarankan)   |
+| `vihara_code`    | string\|null    | kode vihara di KM; wajib bila `vihara_ulid` kosong            |
+| `vihara_name`    | string\|null    | nama organisasi di KM; dipakai saat mendaftarkan otomatis     |
 | `category`       | string          | wajib, salah satu 4 key `dana_*` di atas → selain itu `422`   |
 | `name`           | string\|null    | opsional — nama transaksi (lihat catatan di bawah)            |
 | `donor_name`     | string\|null    | opsional                                                       |
@@ -160,7 +187,9 @@ rekening bank vihara. Vihara Finance otomatis:
 {
   "settlement": {
     "ref": "KM-STL-260715-VVG-01",
-    "vihara_code": "VVG",
+    "vihara_ulid": "01KGRXPVEFPF1NHZ37505ZG3RD",
+    "vihara_code": "V-001",
+    "vihara_name": "Vihāra Vipassanā Giriratana",
     "bank_account_number": "6280-3488-88",
     "gross": 1500000,
     "komisi": 15000,
@@ -174,7 +203,9 @@ rekening bank vihara. Vihara Finance otomatis:
 | Field                 | Tipe          | Aturan                                                                 |
 | --------------------- | ------------- | ---------------------------------------------------------------------- |
 | `ref`                 | string ≤100   | wajib, unik — kunci idempotensi                                        |
-| `vihara_code`         | string        | wajib, kode vihara terdaftar                                            |
+| `vihara_ulid`         | string(26)\|null | ULID organisasi KM (lihat Pencocokan vihara)                         |
+| `vihara_code`         | string\|null  | kode vihara di KM; wajib bila `vihara_ulid` kosong                      |
+| `vihara_name`         | string\|null  | nama organisasi di KM                                                   |
 | `bank_account_number` | string\|null  | dicocokkan digit-only ke master rekening vihara (lihat catatan)         |
 | `gross`               | number > 0    | wajib, **harus** = Σ amount donasi di `km_donation_ids` → selain itu `422` |
 | `komisi`              | number ≥ 0    | wajib                                                                   |

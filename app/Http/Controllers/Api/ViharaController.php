@@ -7,6 +7,7 @@ use App\Models\Vihara;
 use App\Services\ViharaScopeService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
 
 class ViharaController extends Controller
 {
@@ -28,7 +29,8 @@ class ViharaController extends Controller
         if ($search = $request->string('q')->toString()) {
             $q->where(function ($w) use ($search) {
                 $w->where('name', 'like', "%{$search}%")
-                  ->orWhere('code', 'like', "%{$search}%");
+                  ->orWhere('code', 'like', "%{$search}%")
+                  ->orWhere('km_ulid', strtoupper($search));
             });
         }
 
@@ -44,6 +46,7 @@ class ViharaController extends Controller
 
     public function store(Request $request): JsonResponse
     {
+        $this->normalizeKmUlid($request);
         $data = $request->validate([
             'entity_id' => ['sometimes', 'integer', 'exists:entities,id'],
             'name' => ['required', 'string', 'max:255'],
@@ -55,6 +58,7 @@ class ViharaController extends Controller
             'bank_account_number' => ['required', 'string', 'max:32'],
             'bank_account_holder' => ['required', 'string', 'max:255'],
             'npwp' => ['sometimes', 'nullable', 'string', 'max:32'],
+            'km_ulid' => ['sometimes', 'nullable', 'string', 'regex:/^[0-9A-HJKMNP-TV-Z]{26}$/i', 'unique:viharas,km_ulid'],
             'active' => ['sometimes', 'boolean'],
         ]);
 
@@ -73,7 +77,7 @@ class ViharaController extends Controller
             abort(422, 'entity_id wajib diisi — pilih yayasan penaung vihara ini.');
         }
 
-        $data['code'] = $this->nextCode();
+        $data['code'] = Vihara::nextCode();
         $vihara = Vihara::create($data);
 
         return response()->json($vihara->load('entity:id,code,legal_name'), 201);
@@ -81,6 +85,7 @@ class ViharaController extends Controller
 
     public function update(Request $request, Vihara $vihara): JsonResponse
     {
+        $this->normalizeKmUlid($request);
         ViharaScopeService::guardRecord($request, (int) $vihara->id);
 
         $data = $request->validate([
@@ -94,6 +99,7 @@ class ViharaController extends Controller
             'bank_account_number' => ['sometimes', 'string', 'max:32'],
             'bank_account_holder' => ['sometimes', 'string', 'max:255'],
             'npwp' => ['sometimes', 'nullable', 'string', 'max:32'],
+            'km_ulid' => ['sometimes', 'nullable', 'string', 'regex:/^[0-9A-HJKMNP-TV-Z]{26}$/i', Rule::unique('viharas', 'km_ulid')->ignore($vihara->id)],
             'active' => ['sometimes', 'boolean'],
         ]);
 
@@ -141,10 +147,13 @@ class ViharaController extends Controller
         return response()->json(['message' => 'deleted']);
     }
 
-    private function nextCode(): string
+
+    /** ULID disimpan huruf besar; string kosong = lepas tautan KM. */
+    private function normalizeKmUlid(Request $request): void
     {
-        $last = Vihara::query()->where('code', 'like', 'V-%')->orderByDesc('id')->value('code');
-        $n = $last ? ((int) substr($last, 2)) + 1 : 1;
-        return 'V-' . str_pad((string) $n, 3, '0', STR_PAD_LEFT);
+        if ($request->has('km_ulid')) {
+            $v = trim((string) $request->input('km_ulid'));
+            $request->merge(['km_ulid' => $v === '' ? null : strtoupper($v)]);
+        }
     }
 }

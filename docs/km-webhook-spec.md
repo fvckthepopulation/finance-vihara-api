@@ -78,6 +78,19 @@ Tanpa `vihara_ulid` (payload lama, masa peralihan) → dicari lewat
 
 Penerimaan & jurnal dicatat di yayasan (`entity_id`) milik vihara tersebut.
 
+## Kelompok program
+
+`donation.name` (nama produk KM) dikelompokkan otomatis oleh Finance
+Organisasi: tanggal, tahun, "Minggu/Sesi ke-N", pola "13-12", dan awalan
+"Donasi" dibuang, lalu dicocokkan ke kelompok yang sudah ada (sama persis
+atau mirip ≥ 90%), atau dibuatkan kelompok baru. Contoh: "Donasi Puja Bakti
+10 Desember 2026", "Puja Bakti Minggu 6", dan "Puja Bakti 13-12" masuk
+kelompok **Puja Bakti**. Nama asli tetap disimpan sebagai sesi. Respons
+`201` memuat `"program": "Puja Bakti"`. Operator dapat menggabungkan atau
+mengganti nama kelompok; penggabungan berlaku juga untuk donasi berikutnya.
+Nama Penerimaan diisi dari master bila nama mentah atau nama kelompoknya
+cocok dengan master pada kategori yang sama.
+
 ## Mapping kategori (WAJIB)
 
 KM Finance harus mengirim **key kategori milik Vihara Finance** di field

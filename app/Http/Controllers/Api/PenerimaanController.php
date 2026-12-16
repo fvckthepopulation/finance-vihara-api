@@ -63,6 +63,9 @@ class PenerimaanController extends Controller
                 'sourcePayee:id,code,name',
                 'destinationAccount:code,name',
                 'creditAccount:code,name',
+                // Program KM (kelompok + nama sesi asli) untuk penerimaan KalyanaMitta.
+                'kmDonation:id,penerimaan_id,name,program_group_id,status',
+                'kmDonation.programGroup:id,name',
             ])
             ->orderByDesc('date')
             ->orderByDesc('id');
@@ -93,6 +96,8 @@ class PenerimaanController extends Controller
                 'entity', 'vihara:id,code,name', 'bankAccount:id,bank_name,account_number', 'sourcePayee',
                 'destinationAccount:code,name', 'creditAccount:code,name',
                 'journalEntry.lines',
+                'kmDonation:id,penerimaan_id,ref,name,program_group_id,status',
+                'kmDonation.programGroup:id,name',
                 // Jejak siklus, sama seperti pengeluaran (FV-45 poin 10):
                 // penyetuju dan waktunya dicatat sistem, tidak diketik.
                 'createdBy:id,name', 'submittedBy:id,name', 'postedBy:id,name', 'rejectedBy:id,name',

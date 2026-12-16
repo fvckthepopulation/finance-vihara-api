@@ -1,0 +1,192 @@
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Models\KmDonation;
+use App\Models\KmProgramAlias;
+use App\Models\KmProgramGroup;
+use App\Models\TransactionName;
+use App\Services\KmProgramGrouper;
+use App\Services\ViharaScopeService;
+use Carbon\CarbonImmutable;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Validation\ValidationException;
+
+/**
+ * Donasi KalyanaMitta per kelompok program.
+ *
+ * Melihat: penerimaan.view, dibatasi jangkauan organisasi pengguna dan
+ * periode (YTD/bulanan, sama dengan dashboard). Mengubah kelompok (ganti
+ * nama, gabung) berlaku untuk semua organisasi, jadi khusus operator (km.map).
+ */
+class KmProgramController extends Controller
+{
+    public function index(Request $request): JsonResponse
+    {
+        $q = $this->scoped($request);
+
+        $rows = (clone $q)
+            ->leftJoin('km_program_groups as g', 'g.id', '=', 'km_donations.program_group_id')
+            ->groupBy('km_donations.program_group_id', 'g.name')
+            ->select([
+                'km_donations.program_group_id as id',
+                'g.name as name',
+                DB::raw('COUNT(*) as donation_count'),
+                DB::raw('SUM(km_donations.amount) as total'),
+                DB::raw('COUNT(DISTINCT km_donations.name) as session_count'),
+                DB::raw("STRING_AGG(DISTINCT km_donations.category, ',') as categories"),
+                DB::raw("SUM(CASE WHEN km_donations.status = 'paid' THEN km_donations.amount ELSE 0 END) as total_paid"),
+                DB::raw("SUM(CASE WHEN km_donations.status = 'ditransfer' THEN km_donations.amount ELSE 0 END) as total_ditransfer"),
+                DB::raw("SUM(CASE WHEN km_donations.status = 'settled' THEN km_donations.amount ELSE 0 END) as total_settled"),
+                DB::raw('MAX(p.date) as last_date'),
+            ])
+            ->orderByDesc('total')
+            ->get()
+            ->map(fn ($r) => [
+                'id' => $r->id !== null ? (int) $r->id : 0,
+                'name' => $r->name ?? '(tanpa nama program)',
+                'donation_count' => (int) $r->donation_count,
+                'session_count' => (int) $r->session_count,
+                'total' => round((float) $r->total, 2),
+                'categories' => array_values(array_filter(explode(',', (string) $r->categories))),
+                'total_paid' => round((float) $r->total_paid, 2),
+                'total_ditransfer' => round((float) $r->total_ditransfer, 2),
+                'total_settled' => round((float) $r->total_settled, 2),
+                'last_date' => $r->last_date,
+            ]);
+
+        return response()->json([
+            'data' => $rows,
+            'total' => round((float) $rows->sum('total'), 2),
+            'donation_count' => (int) $rows->sum('donation_count'),
+        ]);
+    }
+
+    /** Rincian donasi satu kelompok; id 0 = donasi tanpa nama program. */
+    public function donations(Request $request, int $group): JsonResponse
+    {
+        $q = $this->scoped($request)
+            ->when($group === 0, fn ($w) => $w->whereNull('km_donations.program_group_id'))
+            ->when($group !== 0, fn ($w) => $w->where('km_donations.program_group_id', $group))
+            ->leftJoin('viharas as v', 'v.id', '=', 'km_donations.vihara_id')
+            ->orderByDesc('p.date')->orderByDesc('km_donations.id')
+            ->limit(500)
+            ->get([
+                'km_donations.id', 'km_donations.ref', 'km_donations.name as session', 'km_donations.category',
+                'km_donations.donor_name', 'km_donations.amount', 'km_donations.status',
+                'p.date', 'p.code as penerimaan_code', 'p.id as penerimaan_id', 'v.code as vihara_code', 'v.name as vihara_name',
+            ])
+            ->map(fn ($r) => [
+                'id' => $r->id,
+                'ref' => $r->ref,
+                'session' => $r->session,
+                'category' => $r->category,
+                'donor_name' => $r->donor_name,
+                'amount' => round((float) $r->amount, 2),
+                'status' => $r->status,
+                'status_label' => KmDonation::STATUS_LABELS[$r->status] ?? $r->status,
+                'date' => $r->date,
+                'penerimaan_id' => $r->penerimaan_id,
+                'penerimaan_code' => $r->penerimaan_code,
+                'vihara_code' => $r->vihara_code,
+                'vihara_name' => $r->vihara_name,
+            ]);
+
+        return response()->json(['data' => $q]);
+    }
+
+    /** Ganti nama / tautkan ke master Nama Penerimaan. Khusus operator. */
+    public function update(Request $request, KmProgramGroup $group): JsonResponse
+    {
+        $data = $request->validate([
+            'name' => ['sometimes', 'string', 'max:255'],
+            'transaction_name_id' => ['sometimes', 'nullable', 'integer', 'exists:transaction_names,id'],
+        ]);
+        if (isset($data['transaction_name_id'])
+            && TransactionName::whereKey($data['transaction_name_id'])->value('type') !== 'penerimaan') {
+            throw ValidationException::withMessages(['transaction_name_id' => ['Pilih Nama Penerimaan, bukan nama pengeluaran.']]);
+        }
+
+        DB::transaction(function () use ($group, $data) {
+            if (isset($data['name'])) {
+                $data['name'] = trim($data['name']);
+                // Nama baru juga dikenali sebagai penulisan program ini.
+                $key = KmProgramGrouper::key($data['name']);
+                $alias = KmProgramAlias::where('key', $key)->first();
+                if ($alias && $alias->group_id !== $group->id) {
+                    throw ValidationException::withMessages([
+                        'name' => ['Nama ini sudah dipakai kelompok lain — gunakan Gabungkan.'],
+                    ]);
+                }
+                if (! $alias && $key !== '') {
+                    KmProgramAlias::create(['key' => $key, 'group_id' => $group->id]);
+                }
+            }
+            $group->update($data);
+            KmProgramGrouper::apply($group->donations()->get());
+        });
+
+        return response()->json($group->fresh());
+    }
+
+    /** Gabungkan kelompok ini ke kelompok lain. Khusus operator. */
+    public function merge(Request $request, KmProgramGroup $group): JsonResponse
+    {
+        $data = $request->validate([
+            'into_id' => ['required', 'integer', 'exists:km_program_groups,id'],
+        ]);
+        if ((int) $data['into_id'] === $group->id) {
+            throw ValidationException::withMessages(['into_id' => ['Pilih kelompok lain.']]);
+        }
+        $into = KmProgramGroup::findOrFail($data['into_id']);
+
+        $moved = DB::transaction(function () use ($group, $into) {
+            KmProgramAlias::where('group_id', $group->id)->update(['group_id' => $into->id]);
+            $ids = $group->donations()->pluck('id');
+            KmDonation::whereIn('id', $ids)->update(['program_group_id' => $into->id]);
+            if (! $into->transaction_name_id && $group->transaction_name_id) {
+                $into->update(['transaction_name_id' => $group->transaction_name_id]);
+            }
+            $group->delete();
+            KmProgramGrouper::apply(KmDonation::whereIn('id', $ids)->get());
+
+            return $ids->count();
+        });
+
+        Log::info('Kelompok program KM digabung', [
+            'from' => $group->id, 'from_name' => $group->name, 'into' => $into->id,
+            'donations' => $moved, 'user_id' => $request->user()->id,
+        ]);
+
+        return response()->json(['group' => $into->fresh(), 'moved' => $moved]);
+    }
+
+    // ------------------------------------------------------------------
+
+    /** km_donations dalam jangkauan & periode pengguna, join penerimaan posted. */
+    private function scoped(Request $request)
+    {
+        $data = $request->validate([
+            'mode' => ['sometimes', 'in:ytd,bulan'],
+            'year' => ['sometimes', 'integer', 'min:2000', 'max:2100'],
+            'month' => ['required_if:mode,bulan', 'integer', 'min:1', 'max:12'],
+            'vihara_id' => ['sometimes', 'integer', 'exists:viharas,id'],
+        ]);
+        $viharaIds = ViharaScopeService::readFilterIds($request);
+
+        $mode = $data['mode'] ?? 'ytd';
+        $year = (int) ($data['year'] ?? now()->year);
+        $start = CarbonImmutable::create($year, $mode === 'bulan' ? (int) $data['month'] : 1, 1);
+        $end = $mode === 'bulan' ? $start->endOfMonth() : $start->endOfYear();
+
+        return KmDonation::query()
+            ->join('penerimaan as p', 'p.id', '=', 'km_donations.penerimaan_id')
+            ->where('p.status', 'posted')
+            ->whereBetween('p.date', [$start->toDateString(), $end->toDateString()])
+            ->when($viharaIds !== null, fn ($q) => $q->whereIn('km_donations.vihara_id', $viharaIds));
+    }
+}

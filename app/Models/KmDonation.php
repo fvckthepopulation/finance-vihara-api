@@ -15,7 +15,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * rekonsiliasi vihara) → settled (transfernya cocok di rekening koran).
  */
 #[Fillable([
-    'km_donation_id', 'ref', 'vihara_id', 'category', 'name', 'donor_name',
+    'km_donation_id', 'ref', 'vihara_id', 'category', 'name', 'program_group_id', 'donor_name',
     'amount', 'status', 'paid_at', 'settled_at', 'settlement_id', 'penerimaan_id',
 ])]
 class KmDonation extends Model
@@ -49,6 +49,11 @@ class KmDonation extends Model
     public function settlement(): BelongsTo
     {
         return $this->belongsTo(KmSettlement::class, 'settlement_id');
+    }
+
+    public function programGroup(): BelongsTo
+    {
+        return $this->belongsTo(KmProgramGroup::class, 'program_group_id');
     }
 
     public function penerimaan(): BelongsTo

@@ -44,11 +44,31 @@ Field vihara di kedua event: `vihara_ulid`, `vihara_code`, `vihara_name`.
 2. ULID belum tertaut, tapi ada vihara dengan `code` = `vihara_code` **dan**
    nama sama (`vihara_name`, abaikan besar-kecil & spasi) yang belum tertaut →
    vihara itu, dan ULID-nya ditautkan otomatis.
-3. Selain itu → **vihara baru didaftarkan otomatis**: kode V-NNN dari
-   penomoran Vihara Finance, nama = `vihara_name`, yayasan pertama, aktif,
-   **belum diverifikasi**. Donasi tetap dicatat; respons memuat
-   `"vihara_registered": true`. Admin lalu merapikan yayasan & memverifikasi
-   di Master Vihara.
+3. Selain itu → **event ditahan** (organisasi KM belum dipetakan). Satu
+   environment Finance Organisasi bisa berisi beberapa yayasan dan payload KM
+   tidak menyebut yayasan, jadi organisasi **tidak** dibuat otomatis. Event
+   disimpan di `km_pending_events` dan dijawab `202` (lihat di bawah). Admin
+   global memetakan ULID itu di Master Organisasi — tautkan ke organisasi yang
+   ada, atau buat organisasi baru di yayasan yang dipilih — lalu semua event
+   yang tertahan diproses sesuai urutan masuk.
+
+Selama masih ada event ULID itu yang menunggu (atau gagal diproses ulang),
+event baru dari ULID yang sama **ikut ditahan**, supaya urutan
+paid → settlement terjaga.
+
+`202` — ditahan (bagi KM ini sukses; jangan kirim ulang):
+
+```json
+{
+  "pending": true,
+  "already_pending": false,
+  "pending_event_id": 12,
+  "pending_status": "menunggu",
+  "message": "Organisasi KM belum dipetakan di Finance Organisasi; event disimpan dan diproses setelah dipetakan."
+}
+```
+
+Event dengan `ref` yang sama dikirim ulang → `202` dengan `already_pending: true`.
 
 Tanpa `vihara_ulid` (payload lama, masa peralihan) → dicari lewat
 `vihara_code` saja; kode tak terdaftar → `422`.
@@ -105,7 +125,7 @@ Vihara Finance otomatis membuat Penerimaan posted:
 | `ref`            | string ≤100     | wajib, referensi unik donasi                                  |
 | `vihara_ulid`    | string(26)\|null | ULID organisasi KM — kunci pencocokan vihara (disarankan)   |
 | `vihara_code`    | string\|null    | kode vihara di KM; wajib bila `vihara_ulid` kosong            |
-| `vihara_name`    | string\|null    | nama organisasi di KM; dipakai saat mendaftarkan otomatis     |
+| `vihara_name`    | string\|null    | nama organisasi di KM; ditampilkan saat admin memetakan       |
 | `category`       | string          | wajib, salah satu 4 key `dana_*` di atas → selain itu `422`   |
 | `name`           | string\|null    | opsional — nama transaksi (lihat catatan di bawah)            |
 | `donor_name`     | string\|null    | opsional                                                       |
@@ -126,7 +146,9 @@ dikosongkan dan respons memuat `"name_matched": false`.
   "km_donation_id": 123,
   "penerimaan_id": 45,
   "journal_entry_id": 90,
-  "name_matched": true
+  "name_matched": true,
+  "vihara_code": "VVG",
+  "vihara_linked": false
 }
 ```
 
@@ -136,7 +158,8 @@ dikosongkan dan respons memuat `"name_matched": false`.
 { "already_processed": true, "km_donation_id": 123, "penerimaan_id": 45 }
 ```
 
-`401` token salah · `422` validasi gagal (vihara tak dikenal, kategori bukan
+`202` organisasi belum dipetakan (lihat Pencocokan vihara) · `401` token
+salah · `422` validasi gagal (tanpa ULID & kode tak dikenal, kategori bukan
 `dana_*`, amount ≤ 0, periode akuntansi sudah tutup buku).
 
 ### Efek di Vihara Finance
@@ -249,7 +272,7 @@ ketemu → **fallback** rekening aktif pertama vihara + respons
 }
 ```
 
-`401` token salah · `422` validasi gagal.
+`202` organisasi belum dipetakan · `401` token salah · `422` validasi gagal.
 
 ### Contoh curl
 

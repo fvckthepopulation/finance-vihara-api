@@ -25,6 +25,7 @@ use App\Http\Controllers\Api\PettyCashController;
 use App\Http\Controllers\Api\ReconciliationController;
 use App\Http\Controllers\Api\TransactionController;
 use App\Http\Controllers\Api\TransferRekeningController;
+use App\Http\Controllers\Api\KmPendingController;
 use App\Http\Controllers\Api\ViharaController;
 use Illuminate\Support\Facades\Route;
 
@@ -305,6 +306,13 @@ Route::middleware(['auth:sanctum', 'user.aktif'])->group(function () {
     Route::patch('/viharas/{vihara}', [ViharaController::class, 'update'])->middleware('can:masters.manage');
     Route::post('/viharas/{vihara}/verify', [ViharaController::class, 'verify'])->middleware('can:masters.manage');
     Route::delete('/viharas/{vihara}', [ViharaController::class, 'destroy'])->middleware('can:masters.manage');
+
+    // --- Organisasi KM yang belum dipetakan (webhook KM ditahan) ---
+    Route::middleware('can:masters.manage')->group(function () {
+        Route::get('/km-pending', [KmPendingController::class, 'index']);
+        Route::post('/km-pending/{ulid}/map', [KmPendingController::class, 'map']);
+        Route::post('/km-pending/{ulid}/reject', [KmPendingController::class, 'reject']);
+    });
 
     // --- Laporan ISAK 35 + Anggaran ---
     // Konsolidasi punya izinnya sendiri (FV-32), bukan menitip di

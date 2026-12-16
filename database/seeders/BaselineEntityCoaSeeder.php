@@ -11,7 +11,7 @@ use Illuminate\Database\Seeder;
  *
  * COA ISAK 35 v2 (nonprofit) — mengikuti file mapping "COA_dan_isak35.xlsx":
  *   1100  Kas & Setara Kas (1110 kas kecil, 1115 kas penerimaan, 1120 bank
- *         operasional, 1130 bank donasi, 1160 PG clearing KM)
+ *         operasional, 1130 bank donasi, 1160 Piutang KalyanaMitta)
  *   1300  Aset Lancar Lainnya (1310 uang muka kegiatan)
  *   2100  Liabilitas Jangka Pendek (2110 utang vendor, 2310 suspense donasi)
  *   3000  Aset Neto (3100 tanpa pembatasan, 3200 dengan pembatasan)
@@ -64,7 +64,7 @@ class BaselineEntityCoaSeeder extends Seeder
             ['1115', 'Kas Penerimaan Langsung',                   'asset',     '1100', false, true,  true],
             ['1120', 'Bank Operasional',                          'asset',     '1100', false, true,  true],
             ['1130', 'Bank Donasi',                               'asset',     '1100', false, true,  true],
-            ['1160', 'Payment Gateway Clearing (KM)',             'asset',     '1100', false, true,  true],
+            ['1160', 'Piutang KalyanaMitta',                      'asset',     '1100', false, true,  true],
 
             // ---- 1. Aset — Aset Lancar Lainnya ----
             ['1300', 'ASET LANCAR LAINNYA',                       'asset',     null,   true,  false, false],

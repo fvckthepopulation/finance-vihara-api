@@ -86,7 +86,7 @@ class KasBankController extends Controller
             ->where('subtype', 'topup')->whereNotNull('source_bank_account_id')
             ->groupBy('source_bank_account_id')->selectRaw('source_bank_account_id, SUM(amount) AS s')
             ->pluck('s', 'source_bank_account_id');
-        // Payout PG Clearing → rekening (JE Dr 1130 / Kr 1160, Phase 7 KM).
+        // Payout Piutang KalyanaMitta → rekening (JE Dr 1130 / Kr 1160, Phase 7 KM).
         // Hanya settlement yang transfernya sudah direkonsiliasi (berjurnal).
         $settleIn = DB::table('km_settlements')->where('status', 'settled')->whereNotNull('bank_account_id')
             ->groupBy('bank_account_id')->selectRaw('bank_account_id, SUM(net) AS s')

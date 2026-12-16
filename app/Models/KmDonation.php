@@ -10,7 +10,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 /**
  * Donasi paid dari KM Finance (KalyanaMitta) — diterima via webhook
  * POST /api/webhooks/km/donations/paid. Setiap baris auto-membuat satu
- * penerimaan posted (Dr 1160 PG Clearing (KM) / Kr 4xxx).
+ * penerimaan posted (Dr 1160 Piutang KalyanaMitta / Kr 4xxx).
  * Status: paid (uang masih di KM) → ditransfer (KM sudah settle, menunggu
  * rekonsiliasi vihara) → settled (transfernya cocok di rekening koran).
  */

@@ -114,7 +114,7 @@ KM Finance harus mengirim **key kategori milik Vihara Finance** di field
 
 Dikirim saat sebuah donasi **berhasil dibayar** di payment gateway KM.
 Vihara Finance otomatis membuat Penerimaan posted:
-**Dr 1160 PG Clearing / Kr 4110 (TP) atau 4120 (DP)** sesuai kategori.
+**Dr 1160 Piutang KalyanaMitta / Kr 4110 (TP) atau 4120 (DP)** sesuai kategori.
 
 ### Payload
 
@@ -185,7 +185,7 @@ salah · `422` validasi gagal (tanpa ULID & kode tak dikenal, kategori bukan
   `reference` = `ref`, description `KalyanaMitta | {name} | {donor} | Paid`,
   dibuat oleh sistem (`created_by`/`posted_by` null).
 - Journal entry posted: Dr 1160 / Kr 4110 (TP) atau 4120 (DP) sebesar `amount`.
-- Muncul di Rekonsiliasi PG Clearing sebagai baris **Escrow**.
+- Muncul di Rekonsiliasi Piutang KalyanaMitta sebagai baris **Escrow**.
 
 ### Contoh curl
 
@@ -316,12 +316,12 @@ curl -s -X POST http://localhost:8500/api/webhooks/km/settlements \
 
 | Event               | Jurnal                                        |
 | ------------------- | --------------------------------------------- |
-| donations/paid      | Dr 1160 PG Clearing 500.000 / Kr 4120 500.000 |
+| donations/paid      | Dr 1160 Piutang KalyanaMitta 500.000 / Kr 4120 500.000 |
 | settlements: komisi | Dr 7140 Komisi 5.000 / Kr 1160 5.000          |
 | settlements: net    | Dr 1130 Bank Donasi 495.000 / Kr 1160 495.000 |
 
 Setelah settle penuh, saldo 1160 kembali 0 untuk donasi tsb. Status di layar
-Rekonsiliasi PG Clearing (`GET /api/reconciliation/pg-clearing`): donasi paid
+Rekonsiliasi Piutang KalyanaMitta (`GET /api/reconciliation/pg-clearing`): donasi paid
 tampil **Escrow**, setelah settlement hilang dari pending dan terhitung di
 `settled` + daftar `settlements`.
 

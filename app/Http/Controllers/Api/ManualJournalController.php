@@ -117,6 +117,7 @@ class ManualJournalController extends Controller
         // manual-only (see destroy()).
         $journalEntry->load([
             'entity:id,code,legal_name', 'vihara:id,code,name', 'lines', 'lines.account:code,name',
+            'lines.bankAccount:id,bank_name,account_number',
             'createdBy:id,name', 'postedBy:id,name', 'submittedBy:id,name', 'rejectedBy:id,name',
         ]);
 
@@ -198,6 +199,7 @@ class ManualJournalController extends Controller
                 'reference_id' => null,
                 'description' => $data['description'],
                 'reference' => $data['reference'] ?? null,
+                'saldo_awal' => (bool) ($data['saldo_awal'] ?? false),
                 'total_debit' => $data['total_debit'],
                 'total_credit' => $data['total_credit'],
                 'status' => 'draft',
@@ -248,6 +250,7 @@ class ManualJournalController extends Controller
                 'entry_date' => $data['entry_date'],
                 'description' => $data['description'],
                 'reference' => $data['reference'] ?? null,
+                'saldo_awal' => (bool) ($data['saldo_awal'] ?? false),
                 'total_debit' => $data['total_debit'],
                 'total_credit' => $data['total_credit'],
                 'status' => 'draft',
@@ -328,8 +331,12 @@ class ManualJournalController extends Controller
             'description' => ['required', 'string', 'max:255'],
             'reference' => ['sometimes', 'nullable', 'string', 'max:100'],
             'posting' => ['sometimes', 'boolean'],
+            // Jurnal pembuka saldo: ikut saldo rekening, tidak ikut
+            // rekonsiliasi (bukan mutasi di rekening koran).
+            'saldo_awal' => ['sometimes', 'boolean'],
             'lines' => ['required', 'array', 'min:2'],
             'lines.*.account_code' => ['required', 'exists:accounts,code'],
+            'lines.*.bank_account_id' => ['sometimes', 'nullable', 'integer', 'exists:vihara_bank_accounts,id'],
             'lines.*.debit' => ['required', 'numeric', 'min:0'],
             'lines.*.credit' => ['required', 'numeric', 'min:0'],
             'lines.*.description' => ['sometimes', 'nullable', 'string', 'max:255'],
@@ -390,6 +397,13 @@ class ManualJournalController extends Controller
             $totalCredit += $c;
         }
 
+        if ($pesan = $this->isiRekening($data)) {
+            return response()->json([
+                'message' => $pesan,
+                'errors' => ['lines' => [$pesan]],
+            ], 422);
+        }
+
         if (abs($totalDebit - $totalCredit) > 0.005) {
             return response()->json([
                 'message' => sprintf(
@@ -407,6 +421,66 @@ class ManualJournalController extends Controller
         return $data;
     }
 
+    /**
+     * Baris yang memakai akun bank wajib menyebut rekeningnya — satu akun
+     * COA bisa dipakai beberapa rekening, dan tanpa rekening mutasinya tidak
+     * bisa direkonsiliasi. Bila yayasan hanya punya satu rekening yang boleh
+     * dipakai untuk akun itu, rekening itu dipilih otomatis.
+     *
+     * Mengisi $data['lines'][i]['bank_account_id']; mengembalikan pesan
+     * galat atau null.
+     *
+     * @param  array<string, mixed>  $data
+     */
+    private function isiRekening(array &$data): ?string
+    {
+        $rekening = \App\Models\ViharaBankAccount::query()
+            ->with('viharas:id')
+            ->where('entity_id', $data['entity_id'])
+            ->whereNotNull('coa_account_code')
+            ->get();
+        $viharaId = (int) $data['vihara_id'];
+        $bolehDipakai = fn ($r) => $r->viharas->isEmpty() || $r->viharas->contains('id', $viharaId);
+
+        foreach ($data['lines'] as $i => &$line) {
+            $no = $i + 1;
+            $akun = $line['account_code'];
+            $pilihan = $rekening->where('coa_account_code', $akun);
+            $id = $line['bank_account_id'] ?? null;
+
+            if ($pilihan->isEmpty()) {
+                if ($id !== null) {
+                    return "Baris {$no}: akun {$akun} bukan akun rekening bank, jadi rekening tidak perlu dipilih.";
+                }
+                $line['bank_account_id'] = null;
+
+                continue;
+            }
+
+            if ($id === null) {
+                $aktif = $pilihan->filter(fn ($r) => $r->active && $bolehDipakai($r));
+                if ($aktif->count() !== 1) {
+                    return "Baris {$no}: akun {$akun} dipakai lebih dari satu rekening. Pilih rekeningnya.";
+                }
+                $line['bank_account_id'] = $aktif->first()->id;
+
+                continue;
+            }
+
+            $r = $pilihan->firstWhere('id', (int) $id);
+            if ($r === null) {
+                return "Baris {$no}: rekening yang dipilih tidak memakai akun {$akun} di yayasan ini.";
+            }
+            if (! $bolehDipakai($r)) {
+                return "Baris {$no}: rekening yang dipilih tidak boleh dipakai organisasi ini.";
+            }
+            $line['bank_account_id'] = (int) $id;
+        }
+        unset($line);
+
+        return null;
+    }
+
     /** @param array<int, array<string, mixed>> $lines */
     private function tulisBaris(JournalEntry $entry, array $lines): void
     {
@@ -414,6 +488,7 @@ class ManualJournalController extends Controller
             JournalLine::create([
                 'journal_entry_id' => $entry->id,
                 'account_code' => $line['account_code'],
+                'bank_account_id' => $line['bank_account_id'] ?? null,
                 'debit' => $line['debit'],
                 'credit' => $line['credit'],
                 'description' => $line['description'] ?? null,

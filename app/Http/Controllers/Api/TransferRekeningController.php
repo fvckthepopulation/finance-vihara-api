@@ -100,6 +100,10 @@ class TransferRekeningController extends Controller
             JournalLine::create([
                 'journal_entry_id' => $jurnal->id,
                 'account_code' => $tujuan->coa_account_code,
+                // Rekeningnya ikut disimpan: akun COA saja tidak cukup untuk
+                // rekonsiliasi & saldo per rekening (satu akun bisa dipakai
+                // beberapa rekening).
+                'bank_account_id' => $tujuan->id,
                 'debit' => $data['amount'],
                 'credit' => 0,
                 'description' => $desc,
@@ -107,6 +111,7 @@ class TransferRekeningController extends Controller
             JournalLine::create([
                 'journal_entry_id' => $jurnal->id,
                 'account_code' => $asal->coa_account_code,
+                'bank_account_id' => $asal->id,
                 'debit' => 0,
                 'credit' => $data['amount'],
                 'description' => $desc,

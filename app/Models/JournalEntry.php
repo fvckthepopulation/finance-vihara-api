@@ -11,7 +11,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 
 #[Fillable([
     'entity_id', 'vihara_id', 'entry_date', 'reference_type', 'reference_id',
-    'description', 'reference', 'total_debit', 'total_credit',
+    'description', 'reference', 'saldo_awal', 'total_debit', 'total_credit',
     'status', 'created_by_user_id',
     'posted_at', 'posted_by_user_id',
     'submitted_at', 'submitted_by_user_id',
@@ -46,6 +46,7 @@ class JournalEntry extends Model
     {
         return [
             'entry_date' => 'date',
+            'saldo_awal' => 'boolean',
             'total_debit' => 'decimal:2',
             'total_credit' => 'decimal:2',
             'posted_at' => 'datetime',

@@ -10,8 +10,14 @@ use Illuminate\Support\Facades\DB;
 
 /**
  * Auto-matcher rekonsiliasi bank: baris rekening koran vs dokumen sistem
- * (penerimaan / pembayaran / topup kas kecil) yang posted lewat rekening
- * fisik run tersebut dalam periode run.
+ * (penerimaan / pembayaran / topup kas kecil / settlement KM / transfer antar
+ * rekening / jurnal manual) yang posted lewat rekening fisik run tersebut.
+ *
+ * Periode: dokumen bertanggal dalam periode run, PLUS dokumen periode
+ * sebelumnya yang belum pernah dicocokkan (mis. pembayaran 30 Nov yang baru
+ * tercatat di bank 2 Des) — ditandai `carried`. Batas bawahnya awal run
+ * pertama rekening itu, supaya transaksi sebelum rekonsiliasi dipakai tidak
+ * ikut terseret. Dokumen yang sudah dicocokkan di run lain tidak muncul lagi.
  *
  * Aturan (diadaptasi dari HomeMade):
  * - hanya baris & dokumen yang belum matched; arah dana harus sesuai
@@ -41,13 +47,18 @@ class BankReconMatchingService
         $bankId = $run->bank_account_id;
         $start = $run->period_start->toDateString();
         $end = $run->period_end->toDateString();
+        // Batas bawah dokumen yang terbawa: awal run pertama rekening ini.
+        $floor = ReconciliationRun::query()
+            ->where('bank_account_id', $bankId)
+            ->min('period_start');
+        $floor = $floor !== null ? min(substr((string) $floor, 0, 10), $start) : $start;
 
         $rows = [];
 
         $penerimaan = DB::table('penerimaan')
             ->where('status', 'posted')
             ->where('bank_account_id', $bankId)
-            ->whereBetween('date', [$start, $end])
+            ->whereBetween('date', [$floor, $end])
             ->get(['id', 'date', 'name', 'code', 'amount']);
         foreach ($penerimaan as $r) {
             $rows[] = self::row('penerimaan', $r->id, $r->date, $r->name ?? $r->code, (float) $r->amount, 'masuk');
@@ -56,7 +67,7 @@ class BankReconMatchingService
         $pembayaran = DB::table('pembayaran')
             ->where('status', 'posted')
             ->where('bank_account_id', $bankId)
-            ->whereBetween('date', [$start, $end])
+            ->whereBetween('date', [$floor, $end])
             ->get(['id', 'date', 'name', 'code', 'amount']);
         foreach ($pembayaran as $r) {
             $rows[] = self::row('pembayaran', $r->id, $r->date, $r->name ?? $r->code, (float) $r->amount, 'keluar');
@@ -67,7 +78,7 @@ class BankReconMatchingService
             ->where('m.status', 'posted')
             ->where('m.subtype', 'topup')
             ->where('m.source_bank_account_id', $bankId)
-            ->whereBetween('m.movement_date', [$start, $end])
+            ->whereBetween('m.movement_date', [$floor, $end])
             ->get(['m.id', 'm.movement_date as date', 'm.amount', 'p.name as pic_name', 'm.recipient']);
         foreach ($topups as $r) {
             $pic = $r->pic_name ?? $r->recipient ?? '-';
@@ -110,22 +121,67 @@ class BankReconMatchingService
             ) + ['ref' => $s->ref];
         }
 
-        // Flag matched: ada baris koran yang menunjuk (matched_type, matched_id).
+        // Transfer antar rekening & jurnal manual ke rekening ini (jurnal
+        // saldo awal tidak — itu bukan mutasi di rekening koran). Setoran kas
+        // tunai juga tidak: jurnalnya lahir DARI baris koran rekonsiliasi.
+        $jurnal = RekeningJurnal::baris([RekeningJurnal::TRANSFER, RekeningJurnal::MANUAL])
+            ->where('jl.bank_account_id', $bankId)
+            ->where('je.saldo_awal', false)
+            ->whereBetween('je.entry_date', [$floor, $end])
+            ->get();
+        foreach ($jurnal as $r) {
+            $masuk = (float) $r->masuk > 0;
+            $rows[] = self::row(
+                BankStatementLine::TIPE_JURNAL,
+                $r->id,
+                $r->date,
+                RekeningJurnal::nama($r),
+                $masuk ? (float) $r->masuk : (float) $r->keluar,
+                $masuk ? 'masuk' : 'keluar',
+            );
+        }
+
+        // Flag matched: ada baris koran run ini yang menunjuk (matched_type,
+        // matched_id). Yang sudah dicocokkan di run LAIN dibuang.
         $matchedMap = $run->bankLines()
             ->whereNotNull('matched_type')
             ->get(['id', 'matched_type', 'matched_id'])
             ->mapWithKeys(fn ($l) => ["{$l->matched_type}:{$l->matched_id}" => $l->id]);
+        $runLain = BankStatementLine::query()
+            ->where('reconciliation_run_id', '!=', $run->id)
+            ->whereIn('matched_type', BankStatementLine::MATCHED_TYPES)
+            ->get(['matched_type', 'matched_id'])
+            ->mapWithKeys(fn ($l) => ["{$l->matched_type}:{$l->matched_id}" => true]);
+
+        $rows = array_values(array_filter(
+            $rows,
+            fn ($row) => ! isset($runLain["{$row['type']}:{$row['id']}"]),
+        ));
 
         foreach ($rows as &$row) {
             $lineId = $matchedMap["{$row['type']}:{$row['id']}"] ?? null;
             $row['matched'] = $lineId !== null;
             $row['matched_line_id'] = $lineId;
+            // Dokumen periode sebelumnya yang belum tercocokkan.
+            $row['carried'] = $row['date'] < $start;
         }
         unset($row);
 
         usort($rows, fn ($a, $b) => [$a['date'], $a['type'], $a['id']] <=> [$b['date'], $b['type'], $b['id']]);
 
         return $rows;
+    }
+
+    /**
+     * Baris sistem yang termasuk mutasi buku periode run (bukan yang terbawa
+     * dari periode sebelumnya) — dasar total & saldo sistem run.
+     *
+     * @param  array<int, array<string, mixed>>  $rows
+     * @return array<int, array<string, mixed>>
+     */
+    public static function dalamPeriode(array $rows): array
+    {
+        return array_values(array_filter($rows, fn ($r) => ! ($r['carried'] ?? false)));
     }
 
     /** Cari satu baris sistem dari daftar run (untuk validasi manual match). */
@@ -338,6 +394,12 @@ class BankReconMatchingService
             'status' => $line->status,
             'matched_type' => $line->matched_type,
             'matched_id' => $line->matched_id,
+            // Penanda tanpa dokumen (setoran tunai / penyesuaian): organisasi,
+            // akun lawan, dan apakah jurnalnya sudah dibuat (run selesai).
+            'setoran_vihara_id' => $line->setoran_vihara_id,
+            'penyesuaian_account_code' => $line->penyesuaian_account_code,
+            'penyesuaian_vihara_id' => $line->penyesuaian_vihara_id,
+            'journal_entry_id' => $line->setoran_journal_entry_id ?? $line->penyesuaian_journal_entry_id,
         ];
     }
 
@@ -355,7 +417,7 @@ class BankReconMatchingService
     }
 
     /** Vihara yang boleh memakai rekening ini (pivot kosong = semua vihara yayasannya). */
-    private static function viharaPenggunaRekening(\App\Models\ViharaBankAccount $rekening): array
+    public static function viharaPenggunaRekening(\App\Models\ViharaBankAccount $rekening): array
     {
         $pengguna = $rekening->viharas()->pluck('viharas.id')->all();
         if ($pengguna !== []) {

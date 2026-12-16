@@ -664,10 +664,14 @@ class KmWebhookTest extends TestCase
             'vihara_ulid' => self::ULID_A, 'vihara_code' => 'V-001',
         ]), $this->headers())->assertStatus(202);
 
-        // Admin yayasan tidak memegang masters.manage.
-        Sanctum::actingAs(User::where('email', 'yayasan@ydi.test')->firstOrFail());
-        $this->getJson('/api/km-pending')->assertStatus(403);
-        $this->postJson('/api/km-pending/' . self::ULID_A . '/reject')->assertStatus(403);
+        // Hanya operator sistem (km.map). Admin milik klien — termasuk
+        // admin_teratas yang memegang masters.manage — tidak melihatnya.
+        foreach (['yayasan@ydi.test', 'admin.teratas@ydi.test'] as $email) {
+            Sanctum::actingAs(User::where('email', $email)->firstOrFail());
+            $this->getJson('/api/km-pending')->assertStatus(403);
+            $this->postJson('/api/km-pending/' . self::ULID_A . '/reject')->assertStatus(403);
+            $this->postJson('/api/km-pending/' . self::ULID_A . '/map', ['vihara_id' => Vihara::first()->id])->assertStatus(403);
+        }
 
         $this->loginAdmin();
         $this->postJson('/api/km-pending/' . self::ULID_A . '/reject')

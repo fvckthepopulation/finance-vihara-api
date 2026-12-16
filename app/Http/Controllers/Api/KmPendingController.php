@@ -17,7 +17,7 @@ use Illuminate\Validation\ValidationException;
 /**
  * Organisasi KM yang belum dipetakan (km_pending_events).
  *
- * Admin (masters.manage) melihat daftar ULID KM yang event-nya tertahan, lalu
+ * Operator sistem (izin km.map, hanya superadmin) melihat daftar ULID KM yang event-nya tertahan, lalu
  * memetakannya: tautkan ke organisasi yang sudah ada, atau buat organisasi
  * baru di yayasan yang dipilih. Setelah itu event diproses ulang sesuai
  * urutan masuk dan jurnalnya masuk ke yayasan organisasi tsb. Admin yayasan

@@ -308,7 +308,9 @@ Route::middleware(['auth:sanctum', 'user.aktif'])->group(function () {
     Route::delete('/viharas/{vihara}', [ViharaController::class, 'destroy'])->middleware('can:masters.manage');
 
     // --- Organisasi KM yang belum dipetakan (webhook KM ditahan) ---
-    Route::middleware('can:masters.manage')->group(function () {
+    // Khusus operator sistem: panel ini memperlihatkan organisasi KM dari
+    // luar yayasan pengguna.
+    Route::middleware('can:km.map')->group(function () {
         Route::get('/km-pending', [KmPendingController::class, 'index']);
         Route::post('/km-pending/{ulid}/map', [KmPendingController::class, 'map']);
         Route::post('/km-pending/{ulid}/reject', [KmPendingController::class, 'reject']);

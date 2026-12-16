@@ -78,6 +78,7 @@ class RbacSeeder extends Seeder
         'coa.manage' => 'Ubah Chart of Accounts.',
         'masters.view' => 'Lihat master: vihara, akun kas/bank, yayasan, penerima (payee).',
         'masters.manage' => 'Kelola master: vihara (termasuk verifikasi), rekening bank vihara, dan PIC kas kecil.',
+        'km.map' => 'Petakan organisasi KalyanaMitta yang donasinya tertahan ke organisasi & yayasan. Melihat organisasi KM dari luar yayasan sendiri — khusus operator sistem.',
     ];
 
     /**
@@ -165,6 +166,9 @@ class RbacSeeder extends Seeder
         'coa.manage',
         'masters.view',
         'masters.manage',
+
+        // Pemetaan organisasi KalyanaMitta (operator sistem saja)
+        'km.map',
     ];
 
     /**

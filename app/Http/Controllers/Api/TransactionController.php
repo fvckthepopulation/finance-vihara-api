@@ -63,9 +63,13 @@ class TransactionController extends Controller
         $penerimaanKmIds = collect($paginator->items())
             ->filter(fn ($row) => $row->source === 'km' && $row->tipe === 'Penerimaan')
             ->pluck('id')->all();
-        $kmStatus = $penerimaanKmIds === []
+        $kmRows = $penerimaanKmIds === []
             ? collect()
-            : \App\Models\KmDonation::query()->whereIn('penerimaan_id', $penerimaanKmIds)->pluck('status', 'penerimaan_id');
+            : \App\Models\KmDonation::query()->with('programGroup:id,name')
+                ->whereIn('penerimaan_id', $penerimaanKmIds)
+                ->get(['penerimaan_id', 'status', 'name', 'program_group_id'])
+                ->keyBy('penerimaan_id');
+        $kmStatus = $kmRows->map(fn ($d) => $d->status);
 
         $paginator = $paginator
             ->through(fn ($row) => [
@@ -83,6 +87,9 @@ class TransactionController extends Controller
                 'km_status' => $row->source === 'km' && $row->tipe === 'Penerimaan'
                     ? ($kmStatus[(int) $row->id] ?? null)
                     : null,
+                // Program KM (kelompok) dan nama sesi aslinya dari KalyanaMitta.
+                'km_program' => $kmRows->get((int) $row->id)?->programGroup?->name,
+                'km_session' => $kmRows->get((int) $row->id)?->name,
                 'counterparty' => $row->counterparty,
                 'reference' => $row->reference,
                 'description' => $row->description,

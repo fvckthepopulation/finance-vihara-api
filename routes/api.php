@@ -312,6 +312,7 @@ Route::middleware(['auth:sanctum', 'user.aktif'])->group(function () {
         Route::get('/km-pending', [KmPendingController::class, 'index']);
         Route::post('/km-pending/{ulid}/map', [KmPendingController::class, 'map']);
         Route::post('/km-pending/{ulid}/reject', [KmPendingController::class, 'reject']);
+        Route::post('/km-pending/events/{event}/reject', [KmPendingController::class, 'rejectEvent']);
     });
 
     // --- Laporan ISAK 35 + Anggaran ---

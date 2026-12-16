@@ -601,15 +601,61 @@ class KmWebhookTest extends TestCase
         $this->assertStringContainsString('tutup buku', $event->last_error);
         $this->assertSame(0, KmDonation::count());
 
-        // Selama masih ada yang gagal, event baru ULID ini ikut antre.
+        // Event yang gagal tidak menahan donasi baru organisasi yang sudah tertaut.
         $this->postJson('/api/webhooks/km/donations/paid', $this->donationPayload([
-            'km_donation_id' => 124, 'ref' => 'KM-DON-26071502', 'vihara_ulid' => self::ULID_A,
-        ]), $this->headers())->assertStatus(202);
+            'km_donation_id' => 124, 'ref' => 'KM-DON-26080101', 'vihara_ulid' => self::ULID_A,
+            'paid_at' => '2026-08-01T08:00:00+07:00',
+        ]), $this->headers())->assertStatus(201);
 
+        // Pemetaan ulang memproses yang tadi gagal.
         $periode->update(['status' => 'open']);
         $this->postJson('/api/km-pending/' . self::ULID_A . '/map', ['vihara_id' => $vvg->id])
-            ->assertOk()->assertJson(['processed' => 2, 'failed' => 0]);
+            ->assertOk()->assertJson(['processed' => 1, 'failed' => 0]);
         $this->assertSame(2, KmDonation::where('vihara_id', $vvg->id)->count());
+    }
+
+    public function test_single_bad_event_can_be_rejected_alone(): void
+    {
+        $vvg = Vihara::where('code', 'VVG')->firstOrFail();
+        $this->postJson('/api/webhooks/km/donations/paid', $this->donationPayload([
+            'vihara_ulid' => self::ULID_A, 'vihara_code' => 'V-001',
+        ]), $this->headers())->assertStatus(202);
+        // Settlement rusak: gross tidak sama dengan total donasi.
+        $this->postJson('/api/webhooks/km/settlements', $this->settlementPayload([
+            'vihara_ulid' => self::ULID_A, 'gross' => 600000, 'net' => 595000,
+        ]), $this->headers())->assertStatus(202);
+
+        $this->loginAdmin();
+        $this->postJson('/api/km-pending/' . self::ULID_A . '/map', ['vihara_id' => $vvg->id])
+            ->assertOk()->assertJson(['processed' => 1, 'failed' => 1]);
+        $rusak = KmPendingEvent::where('event_type', 'settlement')->firstOrFail();
+        $this->assertSame('gagal', $rusak->status);
+
+        $this->postJson("/api/km-pending/events/{$rusak->id}/reject")->assertOk();
+        $this->assertSame('ditolak', $rusak->fresh()->status);
+        $this->assertSame(KmDonation::STATUS_PAID, KmDonation::firstOrFail()->status);
+        $this->assertSame([], $this->getJson('/api/km-pending')->json('data'));
+
+        // KM mengirim ulang event yang ditolak → jawaban jujur, bukan "akan diproses".
+        $this->postJson('/api/webhooks/km/settlements', $this->settlementPayload([
+            'vihara_ulid' => self::ULID_A, 'gross' => 600000, 'net' => 595000,
+        ]), $this->headers())
+            ->assertStatus(202)
+            ->assertJson(['pending_status' => 'ditolak'])
+            ->assertJsonPath('message', fn ($m) => str_contains($m, 'ditolak'));
+    }
+
+    public function test_cannot_map_to_unit_umum(): void
+    {
+        $umum = Entity::where('code', 'YDI')->firstOrFail()->pastikanUnitUmum();
+        $this->postJson('/api/webhooks/km/donations/paid', $this->donationPayload([
+            'vihara_ulid' => self::ULID_A, 'vihara_code' => 'V-001',
+        ]), $this->headers())->assertStatus(202);
+
+        $this->loginAdmin();
+        $this->postJson('/api/km-pending/' . self::ULID_A . '/map', ['vihara_id' => $umum->id])
+            ->assertStatus(422)->assertJsonValidationErrors(['vihara_id']);
+        $this->assertNull($umum->fresh()->km_ulid);
     }
 
     public function test_mapping_and_rejecting_need_the_right_access(): void

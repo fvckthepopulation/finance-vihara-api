@@ -52,9 +52,12 @@ Field vihara di kedua event: `vihara_ulid`, `vihara_code`, `vihara_name`.
    ada, atau buat organisasi baru di yayasan yang dipilih — lalu semua event
    yang tertahan diproses sesuai urutan masuk.
 
-Selama masih ada event ULID itu yang menunggu (atau gagal diproses ulang),
-event baru dari ULID yang sama **ikut ditahan**, supaya urutan
-paid → settlement terjaga.
+Selama masih ada event ULID itu yang **menunggu**, event baru dari ULID yang
+sama **ikut ditahan**, supaya urutan paid → settlement terjaga. Event yang
+gagal saat diproses ulang tidak menahan event lain; admin memprosesnya ulang
+atau menolaknya satu per satu. Penolakan berlaku per event: event yang
+ditolak lalu dikirim ulang tetap dijawab `202` dengan `pending_status:
+"ditolak"`, sedangkan event baru dari organisasi itu ditahan seperti biasa.
 
 `202` — ditahan (bagi KM ini sukses; jangan kirim ulang):
 

@@ -109,6 +109,11 @@ class KmPendingController extends Controller
             if (! $vihara->active) {
                 throw ValidationException::withMessages(['vihara_id' => ["{$vihara->code} tidak aktif."]]);
             }
+            if ($vihara->is_umum) {
+                throw ValidationException::withMessages([
+                    'vihara_id' => ["{$vihara->code} adalah unit Umum/Pusat yayasan, bukan organisasi KM."],
+                ]);
+            }
             $vihara->update(['km_ulid' => $ulid]);
         } else {
             if ($linkedElsewhere) {
@@ -167,6 +172,29 @@ class KmPendingController extends Controller
         return response()->json(['rejected' => $n]);
     }
 
+    /**
+     * Tolak satu event (mis. settlement dengan angka rusak) tanpa ikut
+     * membuang event lain organisasi itu. Hanya global.
+     */
+    public function rejectEvent(Request $request, KmPendingEvent $event): JsonResponse
+    {
+        if (! $request->user()->isGlobalScope()) {
+            abort(403, 'Hanya admin tingkat global yang boleh menolak event KM.');
+        }
+        if (! in_array($event->status, KmPendingEvent::OPEN, true)) {
+            abort(422, 'Event ini sudah selesai ditangani.');
+        }
+
+        $event->update([
+            'status' => KmPendingEvent::STATUS_DITOLAK,
+            'handled_by_user_id' => $request->user()->id,
+            'processed_at' => now(),
+        ]);
+        Log::warning('Event KM ditolak', ['event_id' => $event->id, 'ref' => $event->ref, 'user_id' => $request->user()->id]);
+
+        return response()->json(['rejected' => 1, 'event_id' => $event->id]);
+    }
+
     // ------------------------------------------------------------------
 
     /**
@@ -178,39 +206,52 @@ class KmPendingController extends Controller
      */
     private function replay(string $ulid, Vihara $vihara, int $userId): array
     {
-        $processed = 0;
-        $failed = 0;
-        $out = [];
+        // Satu transaksi dengan kunci ULID: webhook yang datang selama replay
+        // menunggu kunci ini, lalu melihat antrean yang sudah kosong (atau
+        // ditahan SEBELUM replay membaca antrean) — tidak ada yang tertinggal.
+        return DB::transaction(function () use ($ulid, $vihara, $userId) {
+            KmPendingEvent::lockUlid($ulid);
 
-        $events = KmPendingEvent::query()
-            ->where('km_ulid', $ulid)
-            ->whereIn('status', KmPendingEvent::OPEN)
-            ->orderBy('id')
-            ->get();
+            $processed = 0;
+            $failed = 0;
+            $out = [];
 
-        foreach ($events as $event) {
-            try {
-                [$status, $body] = DB::transaction(fn () => $event->event_type === KmPendingEvent::TYPE_SETTLEMENT
-                    ? KmWebhookProcessor::settlement($event->payload, $vihara)
-                    : KmWebhookProcessor::donation($event->payload, $vihara));
-                $error = $status >= 300 ? ($body['message'] ?? "HTTP {$status}") : null;
-            } catch (ValidationException $e) {
-                $error = collect($e->errors())->flatten()->first() ?? $e->getMessage();
+            $events = KmPendingEvent::query()
+                ->where('km_ulid', $ulid)
+                ->whereIn('status', KmPendingEvent::OPEN)
+                ->orderBy('id')
+                ->get();
+
+            foreach ($events as $event) {
+                try {
+                    [$status, $body] = DB::transaction(fn () => $event->event_type === KmPendingEvent::TYPE_SETTLEMENT
+                        ? KmWebhookProcessor::settlement($event->payload, $vihara)
+                        : KmWebhookProcessor::donation($event->payload, $vihara));
+                    $error = $status >= 300 ? ($body['message'] ?? "HTTP {$status}") : null;
+                } catch (ValidationException $e) {
+                    $error = collect($e->errors())->flatten()->first() ?? $e->getMessage();
+                } catch (\Throwable $e) {
+                    // Error lain (mis. bentrok unik karena dua admin memetakan
+                    // bersamaan) dicatat per event; savepoint-nya sudah
+                    // di-rollback, event berikutnya tetap diproses.
+                    report($e);
+                    $error = 'Error sistem: ' . $e->getMessage();
+                }
+
+                $event->update([
+                    'status' => $error === null ? KmPendingEvent::STATUS_DIPROSES : KmPendingEvent::STATUS_GAGAL,
+                    'last_error' => $error !== null ? mb_substr($error, 0, 1000) : null,
+                    'vihara_id' => $vihara->id,
+                    'handled_by_user_id' => $userId,
+                    'processed_at' => $error === null ? now() : null,
+                ]);
+                $error === null ? $processed++ : $failed++;
+                $out[] = ['id' => $event->id, 'event_type' => $event->event_type, 'ref' => $event->ref,
+                    'status' => $event->status, 'last_error' => $event->last_error];
             }
 
-            $event->update([
-                'status' => $error === null ? KmPendingEvent::STATUS_DIPROSES : KmPendingEvent::STATUS_GAGAL,
-                'last_error' => $error,
-                'vihara_id' => $vihara->id,
-                'handled_by_user_id' => $userId,
-                'processed_at' => $error === null ? now() : null,
-            ]);
-            $error === null ? $processed++ : $failed++;
-            $out[] = ['id' => $event->id, 'event_type' => $event->event_type, 'ref' => $event->ref,
-                'status' => $event->status, 'last_error' => $error];
-        }
-
-        return ['processed' => $processed, 'failed' => $failed, 'events' => $out];
+            return ['processed' => $processed, 'failed' => $failed, 'events' => $out];
+        });
     }
 
     /**

@@ -7,7 +7,9 @@ use App\Models\KmPendingEvent;
 use App\Services\KmViharaResolver;
 use App\Services\KmWebhookProcessor;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\Rule;
 
@@ -30,6 +32,9 @@ use Illuminate\Validation\Rule;
  * di km_pending_events dan dijawab 202; diproses saat admin memetakannya
  * (KmPendingController). Selama masih ada event ULID itu yang menunggu,
  * event baru ikut ditahan supaya urutan paid → settlement terjaga.
+ * Penolakan berlaku per event, bukan per ULID: donasi baru dari organisasi
+ * yang pernah ditolak tetap ditahan dan muncul lagi di panel, supaya tidak
+ * ada uang masuk yang hilang diam-diam.
  *
  * Keduanya idempotent (unique km_donation_id / ref) — retry aman.
  * Dokumen kontrak: docs/km-webhook-spec.md.
@@ -104,46 +109,64 @@ class KmWebhookController extends Controller
         $ulid = isset($data['vihara_ulid']) && trim((string) $data['vihara_ulid']) !== ''
             ? strtoupper(trim($data['vihara_ulid'])) : null;
 
-        // Event yang sama sudah ditahan (KM mengirim ulang) → jawab sama.
-        $held = KmPendingEvent::query()->where('event_type', $type)->where('ref', $data['ref'])->first();
-        if ($held) {
-            return $this->heldResponse($held, true);
-        }
-
-        $resolved = KmViharaResolver::resolve($ulid, $data['vihara_code'] ?? null, $data['vihara_name'] ?? null);
-        $vihara = $resolved['vihara'];
-
-        if (! $vihara && $ulid === null) {
-            // Payload lama tanpa ULID: tidak bisa dipetakan nanti, tolak.
-            [$status, $body] = KmWebhookProcessor::unprocessable($codeField, 'Organisasi tidak terdaftar di Finance Organisasi.');
+        if ($ulid === null) {
+            // Payload lama tanpa ULID: dicari lewat kode; tak dikenal → tolak
+            // (tidak bisa dipetakan nanti).
+            $vihara = KmViharaResolver::resolve(null, $data['vihara_code'] ?? null, null)['vihara'];
+            [$status, $body] = $vihara
+                ? $process($vihara)
+                : KmWebhookProcessor::unprocessable($codeField, 'Organisasi tidak terdaftar di Finance Organisasi.');
 
             return response()->json($body, $status);
         }
 
-        if (! $vihara || ($ulid !== null && KmPendingEvent::hasOpen($ulid))) {
-            return $this->hold($type, $data, $ulid, $amount);
-        }
+        // Keputusan tahan/proses di bawah kunci ULID yang sama dengan replay
+        // pemetaan, supaya event yang ditahan tidak terlewat replay.
+        return DB::transaction(function () use ($type, $data, $ulid, $amount, $process) {
+            KmPendingEvent::lockUlid($ulid);
 
-        [$status, $body] = $process($vihara);
-        if ($status === 201) {
-            $body['vihara_linked'] = $resolved['linked'];
-        }
+            // Event yang sama sudah ditahan (KM mengirim ulang) → jawab sama.
+            $held = KmPendingEvent::query()->where('event_type', $type)->where('ref', $data['ref'])->first();
+            if ($held) {
+                return $this->heldResponse($held, true);
+            }
 
-        return response()->json($body, $status);
+            $resolved = KmViharaResolver::resolve($ulid, $data['vihara_code'] ?? null, $data['vihara_name'] ?? null);
+            $vihara = $resolved['vihara'];
+
+            if (! $vihara || KmPendingEvent::hasWaiting($ulid)) {
+                return $this->hold($type, $data, $ulid, $amount);
+            }
+
+            [$status, $body] = $process($vihara);
+            if ($status === 201) {
+                $body['vihara_linked'] = $resolved['linked'];
+            }
+
+            return response()->json($body, $status);
+        });
     }
 
     private function hold(string $type, array $data, string $ulid, float $amount): JsonResponse
     {
-        $event = KmPendingEvent::create([
-            'event_type' => $type,
-            'ref' => $data['ref'],
-            'km_ulid' => $ulid,
-            'vihara_code' => $data['vihara_code'] ?? null,
-            'vihara_name' => $data['vihara_name'] ?? null,
-            'amount' => $amount,
-            'payload' => $data,
-            'status' => KmPendingEvent::STATUS_MENUNGGU,
-        ]);
+        try {
+            // Savepoint: bentrok unik (ref sama dikirim bersamaan) tidak
+            // merusak transaksi luar.
+            $event = DB::transaction(fn () => KmPendingEvent::create([
+                'event_type' => $type,
+                'ref' => $data['ref'],
+                'km_ulid' => $ulid,
+                'vihara_code' => $data['vihara_code'] ?? null,
+                'vihara_name' => $data['vihara_name'] ?? null,
+                'amount' => $amount,
+                'payload' => $data,
+                'status' => KmPendingEvent::STATUS_MENUNGGU,
+            ]));
+        } catch (UniqueConstraintViolationException) {
+            $existing = KmPendingEvent::query()->where('event_type', $type)->where('ref', $data['ref'])->firstOrFail();
+
+            return $this->heldResponse($existing, true);
+        }
 
         Log::warning('KM webhook ditahan: organisasi KM belum dipetakan — petakan di Master Organisasi', [
             'event_type' => $type, 'ref' => $data['ref'], 'km_ulid' => $ulid,
@@ -160,7 +183,9 @@ class KmWebhookController extends Controller
             'already_pending' => $already,
             'pending_event_id' => $event->id,
             'pending_status' => $event->status,
-            'message' => 'Organisasi KM belum dipetakan di Finance Organisasi; event disimpan dan diproses setelah dipetakan.',
+            'message' => $event->status === KmPendingEvent::STATUS_DITOLAK
+                ? 'Event ini ditolak admin Finance Organisasi (organisasi/datanya bukan milik environment ini) dan tidak akan dicatat.'
+                : 'Organisasi KM belum dipetakan di Finance Organisasi; event disimpan dan diproses setelah dipetakan.',
         ], 202);
     }
 }

@@ -26,6 +26,7 @@ use App\Http\Controllers\Api\ReconciliationController;
 use App\Http\Controllers\Api\TransactionController;
 use App\Http\Controllers\Api\TransferRekeningController;
 use App\Http\Controllers\Api\KmPendingController;
+use App\Http\Controllers\Api\KmProgramController;
 use App\Http\Controllers\Api\ViharaController;
 use Illuminate\Support\Facades\Route;
 
@@ -315,6 +316,17 @@ Route::middleware(['auth:sanctum', 'user.aktif'])->group(function () {
         Route::post('/km-pending/{ulid}/map', [KmPendingController::class, 'map']);
         Route::post('/km-pending/{ulid}/reject', [KmPendingController::class, 'reject']);
         Route::post('/km-pending/events/{event}/reject', [KmPendingController::class, 'rejectEvent']);
+    });
+
+    // --- Donasi KalyanaMitta per kelompok program ---
+    Route::middleware('can:penerimaan.view')->group(function () {
+        Route::get('/km-programs', [KmProgramController::class, 'index']);
+        Route::get('/km-programs/{group}/donations', [KmProgramController::class, 'donations'])->whereNumber('group');
+    });
+    // Kelompok berlaku untuk semua organisasi → khusus operator.
+    Route::middleware('can:km.map')->group(function () {
+        Route::patch('/km-programs/{group}', [KmProgramController::class, 'update']);
+        Route::post('/km-programs/{group}/merge', [KmProgramController::class, 'merge']);
     });
 
     // --- Laporan ISAK 35 + Anggaran ---

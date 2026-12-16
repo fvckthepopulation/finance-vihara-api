@@ -37,7 +37,9 @@ class DanaUmatController extends Controller
             'year' => ['sometimes', 'integer', 'min:2000', 'max:2100'],
             'month' => ['required_if:mode,bulan', 'integer', 'min:1', 'max:12'],
             'vihara_id' => ['sometimes', 'integer', 'exists:viharas,id'],
+            'source' => ['sometimes', 'nullable', 'in:km,manual'],
         ]);
+        $source = $data['source'] ?? null;
 
         $viharaIds = ViharaScopeService::readFilterIds($request);
 
@@ -50,9 +52,18 @@ class DanaUmatController extends Controller
         $range = [$start->toDateString(), $end->toDateString()];
 
         $base = fn () => Penerimaan::query()
-            ->where('status', 'posted')
-            ->whereBetween('date', $range)
-            ->when($viharaIds !== null, fn ($q) => $q->whereIn('vihara_id', $viharaIds));
+            ->where('penerimaan.status', 'posted')
+            ->whereBetween('penerimaan.date', $range)
+            ->when($viharaIds !== null, fn ($q) => $q->whereIn('penerimaan.vihara_id', $viharaIds))
+            ->when($source === 'km', fn ($q) => $q->where('penerimaan.method', 'auto_credit'))
+            ->when($source === 'manual', fn ($q) => $q->where('penerimaan.method', '!=', 'auto_credit'));
+
+        // Label program: kelompok program KM untuk donasi KalyanaMitta,
+        // Nama Penerimaan (master) untuk input manual.
+        $programLabel = "COALESCE(g.name, penerimaan.name, CASE WHEN penerimaan.method = 'auto_credit' THEN '(tanpa nama program)' ELSE '(tanpa nama)' END)";
+        $withProgram = fn ($q) => $q
+            ->leftJoin('km_donations as kd', 'kd.penerimaan_id', '=', 'penerimaan.id')
+            ->leftJoin('km_program_groups as g', 'g.id', '=', 'kd.program_group_id');
 
         // Count + total dihitung atas seluruh set (bukan hanya baris yang di-cap).
         $agg = $base()
@@ -62,13 +73,32 @@ class DanaUmatController extends Controller
             ->get()
             ->keyBy('category');
 
+        // Ringkasan per program untuk tiap kategori (atas seluruh set).
+        $programs = $withProgram($base())
+            ->whereIn('penerimaan.category', self::CATEGORY_ORDER)
+            ->groupBy('penerimaan.category', DB::raw($programLabel))
+            ->select([
+                'penerimaan.category',
+                DB::raw("{$programLabel} AS label"),
+                DB::raw('COUNT(*) AS tx_count'),
+                DB::raw('SUM(penerimaan.amount) AS tx_total'),
+                DB::raw("SUM(CASE WHEN penerimaan.method = 'auto_credit' THEN 1 ELSE 0 END) AS km_count"),
+            ])
+            ->orderByDesc('tx_total')
+            ->get()
+            ->groupBy('category');
+
         $categories = [];
         foreach (self::CATEGORY_ORDER as $category) {
-            $rows = $base()
-                ->where('category', $category)
-                ->orderByDesc('date')->orderByDesc('id')
+            $rows = $withProgram($base())
+                ->where('penerimaan.category', $category)
+                ->orderByDesc('penerimaan.date')->orderByDesc('penerimaan.id')
                 ->limit(self::ROWS_CAP)
-                ->get(['id', 'date', 'name', 'source_name', 'received_by', 'method', 'description', 'amount'])
+                ->get([
+                    'penerimaan.id', 'penerimaan.date', 'penerimaan.name', 'penerimaan.source_name',
+                    'penerimaan.received_by', 'penerimaan.method', 'penerimaan.description', 'penerimaan.amount',
+                    'g.name as program_name', 'kd.name as program_session',
+                ])
                 ->map(fn (Penerimaan $r) => [
                     'id' => $r->id,
                     'date' => $r->date->toDateString(),
@@ -79,6 +109,10 @@ class DanaUmatController extends Controller
                     'source' => $r->method === 'auto_credit' ? 'km' : 'manual',
                     'description' => $r->description,
                     'amount' => $r->amount,
+                    'program' => $r->method === 'auto_credit'
+                        ? ($r->program_name ?? $r->name ?? '(tanpa nama program)')
+                        : ($r->name ?? null),
+                    'program_session' => $r->method === 'auto_credit' ? $r->program_session : null,
                 ])
                 ->values();
 
@@ -87,12 +121,19 @@ class DanaUmatController extends Controller
                 'label' => self::LABELS[$category],
                 'count' => (int) ($agg[$category]->tx_count ?? 0),
                 'total' => number_format((float) ($agg[$category]->tx_total ?? 0), 2, '.', ''),
+                'programs' => ($programs[$category] ?? collect())->map(fn ($p) => [
+                    'label' => $p->label,
+                    'count' => (int) $p->tx_count,
+                    'km_count' => (int) $p->km_count,
+                    'total' => number_format((float) $p->tx_total, 2, '.', ''),
+                ])->values(),
                 'rows' => $rows,
             ];
         }
 
         return response()->json([
             'period' => ['mode' => $mode, 'year' => $year, 'month' => $month],
+            'source' => $source,
             'categories' => $categories,
         ]);
     }

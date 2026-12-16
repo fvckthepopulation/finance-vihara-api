@@ -6,7 +6,6 @@ use App\Models\Entity;
 use App\Models\KmDonation;
 use App\Models\KmSettlement;
 use App\Models\Penerimaan;
-use App\Models\TransactionName;
 use App\Models\Vihara;
 use App\Models\ViharaBankAccount;
 use Carbon\Carbon;
@@ -59,16 +58,14 @@ class KmWebhookProcessor
         // Jurnal & penerimaan masuk buku yayasan milik organisasi itu.
         $entityId = (int) ($vihara->entity_id ?? Entity::query()->orderBy('id')->value('id'));
 
-        // Nama transaksi divalidasi terhadap master transaction_names untuk
-        // kategori tsb. Tidak match → donasi tetap diterima; nama raw
-        // disimpan di km_donations, penerimaan.name dikosongkan.
+        // Program KM dikelompokkan otomatis (KmProgramGrouper). Nama
+        // Penerimaan diisi dari master bila nama mentah / kelompoknya cocok
+        // dengan master pada kategori yang sama; selain itu dikosongkan dan
+        // nama mentah tetap tersimpan di km_donations.
         $rawName = isset($data['name']) && $data['name'] !== '' ? $data['name'] : null;
-        $nameMatched = $rawName !== null && TransactionName::query()
-            ->where('type', 'penerimaan')
-            ->where('category', $data['category'])
-            ->where('name', $rawName)
-            ->where('active', true)
-            ->exists();
+        $group = KmProgramGrouper::groupFor($rawName);
+        $masterName = KmProgramGrouper::transactionNameFor($rawName, $group, $data['category'], (int) $vihara->id);
+        $nameMatched = $masterName !== null;
 
         // Tanggal buku = tanggal paid_at dalam WIB (app timezone Asia/Jakarta).
         $paidAt = Carbon::parse($data['paid_at']);
@@ -76,7 +73,7 @@ class KmWebhookProcessor
 
         PeriodLockService::guard($entityId, $bookDate, 'donation.paid_at');
 
-        $donation = DB::transaction(function () use ($data, $vihara, $entityId, $rawName, $nameMatched, $paidAt, $bookDate) {
+        $donation = DB::transaction(function () use ($data, $vihara, $entityId, $rawName, $masterName, $group, $paidAt, $bookDate) {
             $creditCode = Penerimaan::creditCodeFor($data['category'], 'auto_credit');
             $donorLabel = $data['donor_name'] ?? 'Anonim';
             $nameLabel = $rawName
@@ -92,7 +89,7 @@ class KmWebhookProcessor
                 'method' => 'auto_credit',
                 'destination_account_code' => '1160',
                 'category' => $data['category'],
-                'name' => $nameMatched ? $rawName : null,
+                'name' => $masterName,
                 'entity_id' => $entityId,
                 'vihara_id' => $vihara->id,
                 'source_name' => $data['donor_name'] ?? null,
@@ -122,6 +119,7 @@ class KmWebhookProcessor
                 'vihara_id' => $vihara->id,
                 'category' => $data['category'],
                 'name' => $rawName,
+                'program_group_id' => $group?->id,
                 'donor_name' => $data['donor_name'] ?? null,
                 'amount' => $data['amount'],
                 'status' => 'paid',
@@ -135,6 +133,7 @@ class KmWebhookProcessor
             'penerimaan_id' => $donation->penerimaan_id,
             'journal_entry_id' => $donation->penerimaan->journal_entry_id,
             'name_matched' => $nameMatched,
+            'program' => $group?->name,
             'vihara_code' => $vihara->code,
         ]];
     }

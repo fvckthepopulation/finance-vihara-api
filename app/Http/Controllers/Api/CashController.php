@@ -18,7 +18,7 @@ class CashController extends Controller
         $asOf = $request->date('as_of_date') ?? now()->startOfDay();
 
         // Cash + Bank accounts (COA ISAK 35):
-        //   1110 Kas, 1120 Kas Kecil, 1130/1140 Bank, 1160 PG Clearing
+        //   1110 Kas, 1120 Kas Kecil, 1130/1140 Bank, 1160 Piutang KalyanaMitta
         $accounts = Account::query()
             ->where('active', true)
             ->where('is_header', false)

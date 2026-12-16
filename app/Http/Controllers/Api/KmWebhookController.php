@@ -20,7 +20,7 @@ use Illuminate\Validation\Rule;
  *
  * 1. POST /api/webhooks/km/donations/paid — donasi dibayar di KM.
  *    Membuat km_donations + penerimaan posted (method auto_credit,
- *    Dr 1160 PG Clearing (KM) / Kr 4110 (TP) atau 4120 (DP) — donasi via KM).
+ *    Dr 1160 Piutang KalyanaMitta / Kr 4110 (TP) atau 4120 (DP) — donasi via KM).
  * 2. POST /api/webhooks/km/settlements — KM sudah mentransfer net ke
  *    rekening organisasi. Membuat km_settlements berstatus menunggu_rekon dan
  *    menandai donasinya `ditransfer` — TANPA jurnal. Jurnal komisi

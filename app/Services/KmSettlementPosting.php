@@ -22,7 +22,7 @@ use Illuminate\Support\Facades\DB;
  *     Kr 1160, bertanggal sesuai rekening koran.
  *  3. Settlement & seluruh donasinya → settled.
  *
- * Setelah ini saldo 1160 (PG Clearing (KM)) untuk donasi group
+ * Setelah ini saldo 1160 (Piutang KalyanaMitta) untuk donasi group
  * tersebut kembali nol: gross yang diakui saat paid = komisi + net.
  */
 class KmSettlementPosting

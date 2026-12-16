@@ -32,7 +32,7 @@ class LaporanController extends Controller
     private const KAS = ['1110', '1115', '1120', '1130'];
 
     /**
-     * Dana di payment gateway — 11xx juga, tapi dilaporkan sebagai barisnya
+     * Piutang KalyanaMitta (1160) — 11xx juga, tapi dilaporkan sebagai barisnya
      * sendiri di Posisi Keuangan, jadi tidak ikut dihitung sebagai kas
      * supaya tidak dobel.
      */
@@ -921,7 +921,7 @@ class LaporanController extends Controller
         return $cache[$kunci] = $kode;
     }
 
-    /** Kas & setara kas: seluruh aset 11xx kecuali clearing payment gateway. */
+    /** Kas & setara kas: seluruh aset 11xx kecuali Piutang KalyanaMitta (1160). */
     private function kodeKas(): array
     {
         $kode = $this->kodeAkun('asset', '11', [self::AKUN_PG_CLEARING]);

@@ -21,7 +21,7 @@ use Illuminate\Support\Facades\DB;
  * Rekonsiliasi — 3 area sesuai mockup:
  * 1. Rekonsiliasi Bank per rekening fisik (run per rekening per bulan,
  *    statement lines manual/import, auto-matcher, complete).
- * 2. PG Clearing (KM) 1160 (read-only; per-donasi dari
+ * 2. Piutang KalyanaMitta 1160 (read-only; per-donasi dari
  *    km_donations / km_settlements — webhook KM Finance, lihat
  *    KmWebhookController). Settlement KM baru settled saat transfernya
  *    dicocokkan di rekonsiliasi bank (area 1) dan run-nya diselesaikan.
@@ -688,7 +688,7 @@ class ReconciliationController extends Controller
     }
 
     // ------------------------------------------------------------------
-    // 2. PG Clearing (1160) — read-only
+    // 2. Piutang KalyanaMitta (1160) — read-only
     // ------------------------------------------------------------------
 
     public function pgClearing(Request $request): JsonResponse

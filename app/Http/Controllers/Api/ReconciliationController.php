@@ -104,16 +104,7 @@ class ReconciliationController extends Controller
             ->orderBy('id')
             ->get();
 
-        $in = DB::table('penerimaan')->where('status', 'posted')->whereNotNull('bank_account_id')
-            ->groupBy('bank_account_id')->selectRaw('bank_account_id, SUM(amount) AS s')
-            ->pluck('s', 'bank_account_id');
-        $out = DB::table('pembayaran')->where('status', 'posted')->whereNotNull('bank_account_id')
-            ->groupBy('bank_account_id')->selectRaw('bank_account_id, SUM(amount) AS s')
-            ->pluck('s', 'bank_account_id');
-        $topup = DB::table('petty_cash_movements')->where('status', 'posted')
-            ->where('subtype', 'topup')->whereNotNull('source_bank_account_id')
-            ->groupBy('source_bank_account_id')->selectRaw('source_bank_account_id, SUM(amount) AS s')
-            ->pluck('s', 'source_bank_account_id');
+        $saldoBuku = \App\Services\RekeningJurnal::saldoPerRekening();
 
         $lastRuns = ReconciliationRun::query()
             ->whereIn('bank_account_id', $accounts->pluck('id'))
@@ -121,8 +112,8 @@ class ReconciliationController extends Controller
             ->get(['id', 'bank_account_id', 'period_month', 'status'])
             ->groupBy('bank_account_id');
 
-        return $accounts->map(function (ViharaBankAccount $a) use ($in, $out, $topup, $lastRuns) {
-            $saldo = (float) ($in[$a->id] ?? 0) - (float) ($out[$a->id] ?? 0) - (float) ($topup[$a->id] ?? 0);
+        return $accounts->map(function (ViharaBankAccount $a) use ($saldoBuku, $lastRuns) {
+            $saldo = $saldoBuku[$a->id] ?? 0.0;
             $runs = $lastRuns->get($a->id);
             $last = $runs?->last();
 
@@ -191,13 +182,16 @@ class ReconciliationController extends Controller
         $systemRows = BankReconMatchingService::systemRows($reconciliation);
         $preview = BankReconMatchingService::preview($reconciliation, $systemRows);
 
+        // Total sistem = mutasi buku periode ini; dokumen yang terbawa dari
+        // periode sebelumnya sudah dihitung di periodenya sendiri.
+        $periodeIni = BankReconMatchingService::dalamPeriode($systemRows);
         $sistemMasuk = array_sum(array_map(
             fn ($r) => $r['direction'] === 'masuk' ? (float) $r['amount'] : 0,
-            $systemRows,
+            $periodeIni,
         ));
         $sistemKeluar = array_sum(array_map(
             fn ($r) => $r['direction'] === 'keluar' ? (float) $r['amount'] : 0,
-            $systemRows,
+            $periodeIni,
         ));
 
         return response()->json([
@@ -554,7 +548,9 @@ class ReconciliationController extends Controller
             'notes' => ['nullable', 'string'],
         ]);
 
-        $systemRows = BankReconMatchingService::systemRows($reconciliation);
+        $systemRows = BankReconMatchingService::dalamPeriode(
+            BankReconMatchingService::systemRows($reconciliation),
+        );
         $systemBalance = array_sum(array_map(
             fn ($r) => ($r['direction'] === 'masuk' ? 1 : -1) * (float) $r['amount'],
             $systemRows,
@@ -658,6 +654,7 @@ class ReconciliationController extends Controller
                 \App\Models\JournalLine::create([
                     'journal_entry_id' => $jurnal->id,
                     'account_code' => $akunBank,
+                    'bank_account_id' => $rekening->id,
                     'debit' => $nominal,
                     'credit' => 0,
                     'description' => $desc,

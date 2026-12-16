@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\PettyCashPic;
 use App\Models\Vihara;
 use App\Models\ViharaBankAccount;
+use App\Services\RekeningJurnal;
 use App\Services\ViharaScopeService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -50,7 +51,9 @@ class KasBankController extends Controller
 
     /**
      * Saldo per rekening = penerimaan − pembayaran − topup kas kecil (posted)
-     * + net settlement KM.
+     * + net settlement KM + mutasi jurnal ber-rekening (transfer antar
+     * rekening, jurnal manual termasuk saldo awal, setoran tunai) — lihat
+     * RekeningJurnal::saldoPerRekening.
      *
      * Rekening milik yayasan dan dipakai bersama (FV-36), jadi ada DUA angka:
      *   - `saldo`: saldo utuh rekening, yang harus cocok dengan rekening
@@ -76,25 +79,10 @@ class KasBankController extends Controller
 
         $porsi = $this->porsiPerVihara();
 
-        $in = DB::table('penerimaan')->where('status', 'posted')->whereNotNull('bank_account_id')
-            ->groupBy('bank_account_id')->selectRaw('bank_account_id, SUM(amount) AS s')
-            ->pluck('s', 'bank_account_id');
-        $out = DB::table('pembayaran')->where('status', 'posted')->whereNotNull('bank_account_id')
-            ->groupBy('bank_account_id')->selectRaw('bank_account_id, SUM(amount) AS s')
-            ->pluck('s', 'bank_account_id');
-        $topup = DB::table('petty_cash_movements')->where('status', 'posted')
-            ->where('subtype', 'topup')->whereNotNull('source_bank_account_id')
-            ->groupBy('source_bank_account_id')->selectRaw('source_bank_account_id, SUM(amount) AS s')
-            ->pluck('s', 'source_bank_account_id');
-        // Payout PG Clearing → rekening (JE Dr 1130 / Kr 1160, Phase 7 KM).
-        // Hanya settlement yang transfernya sudah direkonsiliasi (berjurnal).
-        $settleIn = DB::table('km_settlements')->where('status', 'settled')->whereNotNull('bank_account_id')
-            ->groupBy('bank_account_id')->selectRaw('bank_account_id, SUM(net) AS s')
-            ->pluck('s', 'bank_account_id');
+        $saldoBuku = RekeningJurnal::saldoPerRekening();
 
-        return $accounts->map(function (ViharaBankAccount $a) use ($in, $out, $topup, $settleIn, $porsi, $viharaIds, $tingkatYayasan) {
-            $saldo = (float) ($in[$a->id] ?? 0) - (float) ($out[$a->id] ?? 0) - (float) ($topup[$a->id] ?? 0)
-                + (float) ($settleIn[$a->id] ?? 0);
+        return $accounts->map(function (ViharaBankAccount $a) use ($saldoBuku, $porsi, $viharaIds, $tingkatYayasan) {
+            $saldo = $saldoBuku[$a->id] ?? 0.0;
 
             $rincian = collect($porsi[$a->id] ?? [])
                 ->when($viharaIds !== null, fn ($c) => $c->filter(
@@ -147,6 +135,14 @@ class KasBankController extends Controller
                     DB::table('petty_cash_movements')->where('status', 'posted')
                         ->where('subtype', 'topup')->whereNotNull('source_bank_account_id')
                         ->selectRaw('source_bank_account_id AS bank_account_id, vihara_id, -amount AS nilai'),
+                )
+                ->unionAll(
+                    DB::table('km_settlements')->where('status', 'settled')->whereNotNull('bank_account_id')
+                        ->selectRaw('bank_account_id, vihara_id, net AS nilai'),
+                )
+                ->unionAll(
+                    DB::query()->fromSub(RekeningJurnal::baris(), 'j')
+                        ->selectRaw('bank_account_id, vihara_id, masuk - keluar AS nilai'),
                 ),
             'm',
         )
@@ -392,8 +388,20 @@ class KasBankController extends Controller
                 . "'Penerimaan' AS tipe, bank_account_id, net AS masuk, NULL::numeric AS keluar",
             );
 
+        // Transfer antar rekening, jurnal manual, setoran tunai: tanpa dokumen,
+        // rekeningnya di baris jurnal (RekeningJurnal).
+        $jurnal = DB::query()->fromSub(RekeningJurnal::baris(), 'j')
+            ->when($viharaIds !== null, fn ($q) => $q->whereIn('vihara_id', $viharaIds))
+            ->when($bankAccountId, fn ($q) => $q->where('bank_account_id', $bankAccountId))
+            ->selectRaw(
+                "id, date, CASE reference_type WHEN 'transfer_rekening' THEN 'Transfer antar rekening — ' "
+                . "WHEN 'setoran_tunai' THEN '' ELSE 'Jurnal manual — ' END || COALESCE(description, '') AS name, "
+                . "CASE WHEN masuk > 0 THEN 'Penerimaan' ELSE 'Pengeluaran' END AS tipe, bank_account_id, "
+                . 'NULLIF(masuk, 0) AS masuk, NULLIF(keluar, 0) AS keluar',
+            );
+
         $rows = DB::query()
-            ->fromSub($penerimaan->unionAll($pembayaran)->unionAll($topup)->unionAll($settlement), 'm')
+            ->fromSub($penerimaan->unionAll($pembayaran)->unionAll($topup)->unionAll($settlement)->unionAll($jurnal), 'm')
             ->orderByDesc('date')
             ->orderByDesc('id')
             ->limit(50)

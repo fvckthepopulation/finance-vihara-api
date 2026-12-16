@@ -17,7 +17,14 @@ class BankStatementLine extends Model
     protected $table = 'bank_statement_lines';
 
     /** Dokumen sistem yang bisa di-match ke baris rekening koran. */
-    public const MATCHED_TYPES = ['penerimaan', 'pembayaran', 'petty_topup', self::TIPE_KM_SETTLEMENT];
+    public const MATCHED_TYPES = ['penerimaan', 'pembayaran', 'petty_topup', self::TIPE_KM_SETTLEMENT, self::TIPE_JURNAL];
+
+    /**
+     * Baris jurnal ber-rekening tanpa dokumen sumber: transfer antar
+     * rekening dan jurnal manual (matched_id = journal_lines.id). Lihat
+     * RekeningJurnal.
+     */
+    public const TIPE_JURNAL = 'jurnal_baris';
 
     /**
      * Transfer settlement dari KalyanaMitta (km_settlements). Jurnalnya baru

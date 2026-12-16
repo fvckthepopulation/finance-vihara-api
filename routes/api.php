@@ -189,7 +189,7 @@ Route::middleware(['auth:sanctum', 'user.aktif'])->group(function () {
     Route::delete('/petty-cash/{pettyCashMovement}', [PettyCashController::class, 'destroy'])->middleware('can:petty_cash.declare');
     Route::post('/petty-cash/{pettyCashMovement}/void', [PettyCashController::class, 'void'])->middleware('can:petty_cash.void');
 
-    // Rekonsiliasi — 3 area: PG Clearing (1160), Bank per rekening fisik,
+    // Rekonsiliasi — 3 area: Piutang KalyanaMitta (1160), Bank per rekening fisik,
     // Suspense (2310). Run per (rekening, bulan): lines manual/import,
     // auto-matcher preview + apply, complete.
     // NB: pg-clearing & suspense HARUS sebelum {reconciliation} agar tidak

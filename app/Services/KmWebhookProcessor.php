@@ -80,7 +80,7 @@ class KmWebhookProcessor
                 ?? (Penerimaan::CATEGORIES[$data['category']]['label'] ?? $data['category']);
             $description = "KalyanaMitta | {$nameLabel} | {$donorLabel} | Paid";
 
-            // Penerimaan auto_credit ke 1160 PG Clearing — alur yang sama
+            // Penerimaan auto_credit ke 1160 Piutang KalyanaMitta — alur yang sama
             // dengan input manual bendahara, tapi created/posted by system
             // (created_by_user_id & posted_by_user_id null).
             $penerimaan = Penerimaan::create([

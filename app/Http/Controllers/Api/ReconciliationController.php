@@ -3,14 +3,17 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Models\Account;
 use App\Models\BankStatementLine;
 use App\Models\KmSettlement;
 use App\Models\Penerimaan;
 use App\Models\ReconciliationRun;
+use App\Models\Vihara;
 use App\Models\ViharaBankAccount;
 use App\Services\BankReconMatchingService;
 use App\Services\KmSettlementPosting;
 use App\Services\BankStatementImportService;
+use App\Services\PeriodLockService;
 use App\Services\ViharaScopeService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -193,12 +196,25 @@ class ReconciliationController extends Controller
             fn ($r) => $r['direction'] === 'keluar' ? (float) $r['amount'] : 0,
             $periodeIni,
         ));
+        // Baris bertanda setoran tunai / penyesuaian menjadi jurnal saat run
+        // selesai, jadi ikut dihitung sebagai mutasi buku periode ini.
+        $tanda = $lines->whereIn('matched_type', BankStatementLine::TIPE_TANDA);
+        $sistemMasuk += (float) $tanda->sum('debit');
+        $sistemKeluar += (float) $tanda->sum('credit');
+
+        $reconciliation->load('bankAccount');
 
         return response()->json([
-            'run' => $this->runArray($reconciliation->load('bankAccount')),
+            'run' => $this->runArray($reconciliation),
             'statement_lines' => $lines->map(fn ($l) => BankReconMatchingService::lineArray($l))->values(),
             'system_rows' => $systemRows,
             'preview' => $preview,
+            // Pilihan untuk menandai baris koran tanpa dokumen (setoran tunai,
+            // jurnal penyesuaian).
+            'organisasi' => $this->organisasiRekening($request, $reconciliation),
+            'akun_lawan' => $this->akunLawan($reconciliation)
+                ->map(fn ($a) => ['code' => $a->code, 'name' => $a->name, 'type' => $a->type])
+                ->values(),
             'totals' => [
                 'koran_masuk' => number_format((float) $lines->sum('debit'), 2, '.', ''),
                 'koran_keluar' => number_format((float) $lines->sum('credit'), 2, '.', ''),
@@ -399,10 +415,15 @@ class ReconciliationController extends Controller
         $data = $request->validate(['line_id' => ['required', 'integer']]);
         $line = $reconciliation->bankLines()->findOrFail($data['line_id']);
 
+        // Penanda setoran tunai / penyesuaian ikut dilepas; jurnalnya belum
+        // ada selama run masih berjalan.
         $line->update([
             'matched_type' => null,
             'matched_id' => null,
             'matched_journal_line_id' => null,
+            'setoran_vihara_id' => null,
+            'penyesuaian_account_code' => null,
+            'penyesuaian_vihara_id' => null,
             'status' => 'unmatched',
         ]);
 
@@ -456,7 +477,7 @@ class ReconciliationController extends Controller
 
         if ($nominal + $sudahDitandai > $saldoTunai + 0.005) {
             return response()->json([
-                'message' => 'Setoran melebihi kas tunai vihara itu. Saldo kas tunai '
+                'message' => 'Setoran melebihi kas tunai organisasi itu. Saldo kas tunai '
                     . number_format($saldoTunai, 0, ',', '.')
                     . ($sudahDitandai > 0
                         ? ', dan ' . number_format($sudahDitandai, 0, ',', '.') . ' di antaranya sudah ditandai di baris lain.'
@@ -495,6 +516,129 @@ class ReconciliationController extends Controller
         ]);
 
         return response()->json($line->fresh());
+    }
+
+    /**
+     * Tandai baris koran yang tidak punya dokumen di aplikasi (biaya admin,
+     * bunga, tarik tunai) dengan akun lawannya. Jurnalnya dibuat saat
+     * rekonsiliasi diselesaikan (lihat bukukanPenyesuaian): uang masuk
+     * Dr rekening / Kr akun lawan, uang keluar Dr akun lawan / Kr rekening.
+     */
+    public function tandaiPenyesuaian(
+        Request $request,
+        ReconciliationRun $reconciliation,
+        BankStatementLine $line,
+    ): JsonResponse {
+        ViharaScopeService::guardRecord($request, $reconciliation->vihara_id);
+        $this->assertInProgress($reconciliation);
+        $this->assertLineInRun($reconciliation, $line);
+
+        $data = $request->validate([
+            'vihara_id' => ['required', 'integer', 'exists:viharas,id'],
+            'account_code' => ['required', 'string', 'max:10'],
+        ]);
+        ViharaScopeService::guardRecord($request, $data['vihara_id']);
+
+        if ($line->matched_type !== null && $line->matched_type !== BankStatementLine::TIPE_PENYESUAIAN) {
+            return response()->json(['message' => 'Baris koran ini sudah dicocokkan ke dokumen lain.'], 422);
+        }
+
+        $rekening = $reconciliation->bankAccount;
+        if (! $rekening?->coa_account_code) {
+            return response()->json(['message' => 'Rekening rekonsiliasi belum punya akun COA, jadi penyesuaian tidak bisa dijurnal.'], 422);
+        }
+        if (! in_array((int) $data['vihara_id'], BankReconMatchingService::viharaPenggunaRekening($rekening), true)) {
+            return response()->json(['message' => 'Organisasi itu tidak memakai rekening ini.'], 422);
+        }
+
+        $masuk = (float) $line->debit > 0;
+        $akun = $this->akunLawan($reconciliation)->firstWhere('code', $data['account_code']);
+        if ($akun === null) {
+            return response()->json([
+                'message' => 'Akun lawan tidak bisa dipakai: harus akun aktif (bukan induk) dan bukan akun rekening bank. '
+                    .'Untuk pindah dana antar rekening gunakan Transfer antar rekening.',
+            ], 422);
+        }
+        if ($masuk && $akun->code === '1115') {
+            return response()->json(['message' => 'Uang masuk dari kas tunai ditandai lewat tombol Setoran tunai.'], 422);
+        }
+
+        PeriodLockService::guard($rekening->entity_id, $line->date->toDateString(), 'date');
+
+        $line->update([
+            'matched_type' => BankStatementLine::TIPE_PENYESUAIAN,
+            'matched_id' => null,
+            'penyesuaian_account_code' => $akun->code,
+            'penyesuaian_vihara_id' => $data['vihara_id'],
+            'status' => 'matched',
+        ]);
+
+        return response()->json(BankReconMatchingService::lineArray($line->fresh()));
+    }
+
+    /** Batalkan penandaan penyesuaian (selama run belum diselesaikan). */
+    public function batalkanPenyesuaian(
+        Request $request,
+        ReconciliationRun $reconciliation,
+        BankStatementLine $line,
+    ): JsonResponse {
+        ViharaScopeService::guardRecord($request, $reconciliation->vihara_id);
+        $this->assertInProgress($reconciliation);
+        $this->assertLineInRun($reconciliation, $line);
+
+        if ($line->matched_type !== BankStatementLine::TIPE_PENYESUAIAN) {
+            return response()->json(['message' => 'Baris ini bukan jurnal penyesuaian.'], 422);
+        }
+
+        $line->update([
+            'matched_type' => null,
+            'penyesuaian_account_code' => null,
+            'penyesuaian_vihara_id' => null,
+            'status' => 'unmatched',
+        ]);
+
+        return response()->json(BankReconMatchingService::lineArray($line->fresh()));
+    }
+
+    /**
+     * Akun yang boleh jadi lawan penyesuaian: aktif, bukan induk, milik
+     * semua yayasan atau yayasan rekening ini, dan bukan akun rekening bank
+     * (perpindahan antar rekening lewat Transfer antar rekening).
+     *
+     * @return \Illuminate\Support\Collection<int, Account>
+     */
+    private function akunLawan(ReconciliationRun $reconciliation): \Illuminate\Support\Collection
+    {
+        $entityId = $reconciliation->bankAccount?->entity_id;
+        $akunBank = ViharaBankAccount::query()->whereNotNull('coa_account_code')
+            ->distinct()->pluck('coa_account_code');
+
+        return Account::query()
+            ->where('active', true)
+            ->where('is_header', false)
+            ->where(fn ($q) => $q->whereNull('entity_id')->when($entityId, fn ($w) => $w->orWhere('entity_id', $entityId)))
+            ->whereNotIn('code', $akunBank)
+            ->orderBy('code')
+            ->get(['code', 'name', 'type']);
+    }
+
+    /** Organisasi pemakai rekening run yang masuk jangkauan user. */
+    private function organisasiRekening(Request $request, ReconciliationRun $reconciliation): array
+    {
+        $rekening = $reconciliation->bankAccount;
+        if ($rekening === null) {
+            return [];
+        }
+        $ids = BankReconMatchingService::viharaPenggunaRekening($rekening);
+        $boleh = $request->user()->allowedViharaIds();
+        if ($boleh !== null) {
+            $ids = array_values(array_intersect($ids, $boleh));
+        }
+
+        return Vihara::query()->whereIn('id', $ids)->orderBy('code')
+            ->get(['id', 'code', 'name'])
+            ->map(fn ($v) => ['id' => $v->id, 'code' => $v->code, 'name' => $v->name])
+            ->all();
     }
 
     /** Saldo akun 1115 satu vihara, dari buku besar. */
@@ -555,6 +699,12 @@ class ReconciliationController extends Controller
             fn ($r) => ($r['direction'] === 'masuk' ? 1 : -1) * (float) $r['amount'],
             $systemRows,
         ));
+        // Ditambah jurnal yang lahir dari baris koran bertanda (lihat show()).
+        $tanda = $reconciliation->bankLines()->whereIn('matched_type', BankStatementLine::TIPE_TANDA);
+        $systemBalance += (float) (clone $tanda)->sum('debit') - (float) (clone $tanda)->sum('credit');
+
+        // Periode tutup buku dicek dulu, sebelum jurnal apa pun dibuat.
+        $this->cekPeriodePenyesuaian($reconciliation);
 
         // Jurnal setoran kas tunai dibuat DI SINI, bukan saat ditandai:
         // selama rekonsiliasi belum selesai, penandaannya masih boleh
@@ -564,6 +714,9 @@ class ReconciliationController extends Controller
         // Sama halnya transfer settlement KalyanaMitta: komisi + uang masuk
         // baru dijurnal, dan donasinya baru settled, saat rekon selesai.
         $this->bukukanSettlementKm($reconciliation, $request);
+
+        // Begitu pula jurnal penyesuaian (biaya admin, bunga, tarik tunai).
+        $this->bukukanPenyesuaian($reconciliation, $request);
 
         $reconciliation->update([
             'status' => 'completed',
@@ -668,6 +821,95 @@ class ReconciliationController extends Controller
                 ]);
 
                 $line->update(['setoran_journal_entry_id' => $jurnal->id]);
+            }
+        });
+    }
+
+    /** Baris penyesuaian yang belum berjurnal. */
+    private function barisPenyesuaian(ReconciliationRun $reconciliation): \Illuminate\Database\Eloquent\Collection
+    {
+        return $reconciliation->bankLines()
+            ->where('matched_type', BankStatementLine::TIPE_PENYESUAIAN)
+            ->whereNull('penyesuaian_journal_entry_id')
+            ->get();
+    }
+
+    private function cekPeriodePenyesuaian(ReconciliationRun $reconciliation): void
+    {
+        $entityId = $reconciliation->bankAccount?->entity_id;
+        if ($entityId === null) {
+            return;
+        }
+        foreach ($this->barisPenyesuaian($reconciliation) as $line) {
+            PeriodLockService::guard($entityId, $line->date->toDateString(), 'date');
+        }
+    }
+
+    /**
+     * Jurnal penyesuaian untuk tiap baris yang ditandai: uang masuk
+     * Dr rekening / Kr akun lawan, uang keluar Dr akun lawan / Kr rekening,
+     * bertanggal sesuai rekening koran.
+     */
+    private function bukukanPenyesuaian(ReconciliationRun $reconciliation, Request $request): void
+    {
+        $baris = $this->barisPenyesuaian($reconciliation);
+        if ($baris->isEmpty()) {
+            return;
+        }
+
+        $rekening = $reconciliation->bankAccount;
+        $akunBank = $rekening?->coa_account_code;
+        if (! $akunBank) {
+            abort(422, 'Rekening rekonsiliasi belum punya akun COA, jadi penyesuaian tidak bisa dijurnal.');
+        }
+        $namaAkun = Account::query()->whereIn('code', $baris->pluck('penyesuaian_account_code'))
+            ->pluck('name', 'code');
+
+        DB::transaction(function () use ($baris, $rekening, $akunBank, $namaAkun, $request) {
+            foreach ($baris as $line) {
+                $masuk = (float) $line->debit > 0;
+                $nominal = $masuk ? (float) $line->debit : (float) $line->credit;
+                if ($nominal <= 0) {
+                    continue;
+                }
+                $lawan = $line->penyesuaian_account_code;
+                $desc = 'Penyesuaian rekonsiliasi '.$rekening->label()
+                    .' — '.($namaAkun[$lawan] ?? $lawan).' — '.$line->description;
+                $desc = mb_substr($desc, 0, 255);
+
+                $jurnal = \App\Models\JournalEntry::create([
+                    'entity_id' => $rekening->entity_id,
+                    'vihara_id' => $line->penyesuaian_vihara_id,
+                    'entry_date' => $line->date,
+                    'reference_type' => \App\Services\RekeningJurnal::PENYESUAIAN,
+                    'reference_id' => $line->id,
+                    'description' => $desc,
+                    'total_debit' => $nominal,
+                    'total_credit' => $nominal,
+                    'status' => 'posted',
+                    'posted_at' => now(),
+                    'posted_by_user_id' => $request->user()?->id,
+                    'created_by_user_id' => $request->user()?->id,
+                ]);
+
+                \App\Models\JournalLine::create([
+                    'journal_entry_id' => $jurnal->id,
+                    'account_code' => $masuk ? $akunBank : $lawan,
+                    'bank_account_id' => $masuk ? $rekening->id : null,
+                    'debit' => $nominal,
+                    'credit' => 0,
+                    'description' => $desc,
+                ]);
+                \App\Models\JournalLine::create([
+                    'journal_entry_id' => $jurnal->id,
+                    'account_code' => $masuk ? $lawan : $akunBank,
+                    'bank_account_id' => $masuk ? null : $rekening->id,
+                    'debit' => 0,
+                    'credit' => $nominal,
+                    'description' => $desc,
+                ]);
+
+                $line->update(['penyesuaian_journal_entry_id' => $jurnal->id]);
             }
         });
     }

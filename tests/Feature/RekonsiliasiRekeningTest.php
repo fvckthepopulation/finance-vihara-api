@@ -188,4 +188,79 @@ class RekonsiliasiRekeningTest extends TestCase
         $runAgustus = $this->buatRun($this->mandiri, '2026-08');
         $this->assertSame([], $this->barisSistem($runAgustus));
     }
+
+    public function test_biaya_admin_ditandai_penyesuaian_dan_dijurnal_saat_selesai(): void
+    {
+        $run = $this->buatRun($this->mandiri, '2026-07');
+        $this->barisKoran($run, '2026-07-31', 'keluar', 6500);
+        $lineId = (int) DB::table('bank_statement_lines')->where('reconciliation_run_id', $run)->value('id');
+
+        $detail = $this->getJson("/api/reconciliation/{$run}")->assertOk();
+        $this->assertContains($this->vvg->id, array_column($detail->json('organisasi'), 'id'));
+        $akun = array_column($detail->json('akun_lawan'), 'code');
+        $this->assertContains('6200', $akun);
+        $this->assertNotContains('1120', $akun);
+        $this->assertNotContains('1130', $akun);
+
+        $this->postJson("/api/reconciliation/{$run}/lines/{$lineId}/penyesuaian", [
+            'vihara_id' => $this->vvg->id,
+            'account_code' => '6200',
+        ])->assertOk()
+            ->assertJsonPath('matched_type', 'penyesuaian')
+            ->assertJsonPath('penyesuaian_account_code', '6200');
+
+        // Belum ada jurnal; baris tidak lagi "hanya di koran" dan ikut total buku.
+        $this->assertSame(0, DB::table('journal_entries')->where('reference_type', 'penyesuaian_rekon')->count());
+        $detail = $this->getJson("/api/reconciliation/{$run}")->assertOk();
+        $this->assertSame([], $detail->json('preview.only_koran'));
+        $this->assertSame('6500.00', $detail->json('totals.sistem_keluar'));
+
+        $this->postJson("/api/reconciliation/{$run}/complete", [])->assertOk()
+            ->assertJsonPath('system_balance', '-6500.00');
+
+        $je = DB::table('journal_entries')->where('reference_type', 'penyesuaian_rekon')->first();
+        $this->assertNotNull($je);
+        $this->assertSame('2026-07-31', substr((string) $je->entry_date, 0, 10));
+        $this->assertSame($this->vvg->id, (int) $je->vihara_id);
+        $baris = DB::table('journal_lines')->where('journal_entry_id', $je->id)->orderBy('id')->get();
+        $this->assertSame(['6200', '1120'], $baris->pluck('account_code')->all());
+        $this->assertSame(6500.0, (float) $baris[0]->debit);
+        $this->assertSame(6500.0, (float) $baris[1]->credit);
+        $this->assertNull($baris[0]->bank_account_id);
+        $this->assertSame($this->mandiri->id, (int) $baris[1]->bank_account_id);
+        $this->assertSame($je->id, DB::table('bank_statement_lines')->where('id', $lineId)->value('penyesuaian_journal_entry_id'));
+
+        // Saldo rekening ikut turun; run berikutnya tidak menampilkannya lagi.
+        $saldo = collect($this->getJson('/api/kas-bank')->assertOk()->json('bank_accounts'))->keyBy('id');
+        $this->assertSame('-6500.00', $saldo[$this->mandiri->id]['saldo']);
+        $this->assertSame([], $this->barisSistem($this->buatRun($this->mandiri, '2026-08')));
+    }
+
+    public function test_penyesuaian_menolak_akun_bank_dan_bisa_dilepas(): void
+    {
+        $run = $this->buatRun($this->bca, '2026-07');
+        $this->barisKoran($run, '2026-07-15', 'masuk', 12000);
+        $lineId = (int) DB::table('bank_statement_lines')->where('reconciliation_run_id', $run)->value('id');
+        $url = "/api/reconciliation/{$run}/lines/{$lineId}/penyesuaian";
+
+        $this->postJson($url, ['vihara_id' => $this->vvg->id, 'account_code' => '1120'])->assertStatus(422);
+        $this->postJson($url, ['vihara_id' => $this->vvg->id, 'account_code' => '1115'])->assertStatus(422);
+
+        // Rekening BCA khusus VVG — organisasi lain tidak memakainya.
+        $lain = Vihara::where('entity_id', $this->vvg->entity_id)->where('id', '!=', $this->vvg->id)->firstOrFail();
+        $this->postJson($url, ['vihara_id' => $lain->id, 'account_code' => '4210'])->assertStatus(422);
+
+        $this->postJson($url, ['vihara_id' => $this->vvg->id, 'account_code' => '4210'])->assertOk();
+        $this->deleteJson($url)->assertOk()->assertJsonPath('matched_type', null);
+
+        $this->postJson($url, ['vihara_id' => $this->vvg->id, 'account_code' => '4210'])->assertOk();
+        $this->postJson("/api/reconciliation/{$run}/unmatch", ['line_id' => $lineId])->assertOk();
+        $line = DB::table('bank_statement_lines')->where('id', $lineId)->first();
+        $this->assertNull($line->matched_type);
+        $this->assertNull($line->penyesuaian_account_code);
+        $this->assertNull($line->penyesuaian_vihara_id);
+
+        $this->postJson("/api/reconciliation/{$run}/complete", [])->assertOk();
+        $this->assertSame(0, DB::table('journal_entries')->where('reference_type', 'penyesuaian_rekon')->count());
+    }
 }

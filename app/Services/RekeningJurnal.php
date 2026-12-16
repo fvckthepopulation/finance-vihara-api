@@ -8,7 +8,8 @@ use Illuminate\Support\Facades\DB;
 /**
  * Mutasi rekening yang hanya tercatat di jurnal — tanpa dokumen penerimaan,
  * pembayaran, atau kas kecil: transfer antar rekening, jurnal manual ke akun
- * bank, dan setoran kas tunai. Rekeningnya ada di journal_lines.bank_account_id.
+ * bank, setoran kas tunai, dan jurnal penyesuaian dari rekonsiliasi.
+ * Rekeningnya ada di journal_lines.bank_account_id.
  *
  * Sumber tunggal untuk saldo & mutasi per rekening (Kas & Bank, kartu
  * Rekonsiliasi Bank) dan untuk baris sistem rekonsiliasi.
@@ -18,14 +19,16 @@ class RekeningJurnal
     public const TRANSFER = 'transfer_rekening';
     public const MANUAL = 'manual';
     public const SETORAN_TUNAI = 'setoran_tunai';
+    public const PENYESUAIAN = 'penyesuaian_rekon';
 
-    public const SUMBER = [self::TRANSFER, self::MANUAL, self::SETORAN_TUNAI];
+    public const SUMBER = [self::TRANSFER, self::MANUAL, self::SETORAN_TUNAI, self::PENYESUAIAN];
 
     /** Label tampilan per jenis sumber. */
     public const LABEL = [
         self::TRANSFER => 'Transfer antar rekening',
         self::MANUAL => 'Jurnal manual',
         self::SETORAN_TUNAI => 'Setoran kas tunai',
+        self::PENYESUAIAN => 'Penyesuaian rekonsiliasi',
     ];
 
     /**

@@ -394,6 +394,12 @@ class BankReconMatchingService
             'status' => $line->status,
             'matched_type' => $line->matched_type,
             'matched_id' => $line->matched_id,
+            // Penanda tanpa dokumen (setoran tunai / penyesuaian): organisasi,
+            // akun lawan, dan apakah jurnalnya sudah dibuat (run selesai).
+            'setoran_vihara_id' => $line->setoran_vihara_id,
+            'penyesuaian_account_code' => $line->penyesuaian_account_code,
+            'penyesuaian_vihara_id' => $line->penyesuaian_vihara_id,
+            'journal_entry_id' => $line->setoran_journal_entry_id ?? $line->penyesuaian_journal_entry_id,
         ];
     }
 
@@ -411,7 +417,7 @@ class BankReconMatchingService
     }
 
     /** Vihara yang boleh memakai rekening ini (pivot kosong = semua vihara yayasannya). */
-    private static function viharaPenggunaRekening(\App\Models\ViharaBankAccount $rekening): array
+    public static function viharaPenggunaRekening(\App\Models\ViharaBankAccount $rekening): array
     {
         $pengguna = $rekening->viharas()->pluck('viharas.id')->all();
         if ($pengguna !== []) {

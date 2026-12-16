@@ -395,7 +395,7 @@ class KasBankController extends Controller
             ->when($bankAccountId, fn ($q) => $q->where('bank_account_id', $bankAccountId))
             ->selectRaw(
                 "id, date, CASE reference_type WHEN 'transfer_rekening' THEN 'Transfer antar rekening — ' "
-                . "WHEN 'setoran_tunai' THEN '' ELSE 'Jurnal manual — ' END || COALESCE(description, '') AS name, "
+                . "WHEN 'setoran_tunai' THEN '' WHEN 'penyesuaian_rekon' THEN '' ELSE 'Jurnal manual — ' END || COALESCE(description, '') AS name, "
                 . "CASE WHEN masuk > 0 THEN 'Penerimaan' ELSE 'Pengeluaran' END AS tipe, bank_account_id, "
                 . 'NULLIF(masuk, 0) AS masuk, NULLIF(keluar, 0) AS keluar',
             );

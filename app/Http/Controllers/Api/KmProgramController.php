@@ -59,10 +59,20 @@ class KmProgramController extends Controller
                 'last_date' => $r->last_date,
             ]);
 
+        // Ringkasan per status untuk kartu filter: ikut cari & kategori, tetapi
+        // tidak ikut filter status itu sendiri (supaya kartu lain tetap terisi).
+        $byStatus = $this->scoped($request, withStatus: false)
+            ->groupBy('km_donations.status')
+            ->selectRaw('km_donations.status, COUNT(*) as n, SUM(km_donations.amount) as s')
+            ->get()
+            ->mapWithKeys(fn ($r) => [$r->status => ['count' => (int) $r->n, 'amount' => round((float) $r->s, 2)]]);
+
         return response()->json([
             'data' => $rows,
             'total' => round((float) $rows->sum('total'), 2),
             'donation_count' => (int) $rows->sum('donation_count'),
+            'by_status' => collect(array_keys(KmDonation::STATUS_LABELS))
+                ->mapWithKeys(fn ($k) => [$k => $byStatus[$k] ?? ['count' => 0, 'amount' => 0.0]]),
         ]);
     }
 
@@ -77,7 +87,7 @@ class KmProgramController extends Controller
             ->limit(500)
             ->get([
                 'km_donations.id', 'km_donations.ref', 'km_donations.name as session', 'km_donations.category',
-                'km_donations.donor_name', 'km_donations.amount', 'km_donations.status',
+                'km_donations.donor_name', 'km_donations.donor_phone', 'km_donations.amount', 'km_donations.status',
                 'p.date', 'p.code as penerimaan_code', 'p.id as penerimaan_id', 'v.code as vihara_code', 'v.name as vihara_name',
             ])
             ->map(fn ($r) => [
@@ -86,6 +96,7 @@ class KmProgramController extends Controller
                 'session' => $r->session,
                 'category' => $r->category,
                 'donor_name' => $r->donor_name,
+                'donor_phone' => $r->donor_phone,
                 'amount' => round((float) $r->amount, 2),
                 'status' => $r->status,
                 'status_label' => KmDonation::STATUS_LABELS[$r->status] ?? $r->status,
@@ -167,15 +178,26 @@ class KmProgramController extends Controller
 
     // ------------------------------------------------------------------
 
-    /** km_donations dalam jangkauan & periode pengguna, join penerimaan posted. */
-    private function scoped(Request $request)
+    /**
+     * km_donations dalam jangkauan & periode pengguna, join penerimaan posted.
+     *
+     * Filter opsional: `cari` (no. pesanan, kode penerimaan, donatur, no.
+     * telepon, nama program), `kategori` (kategori dana), `status` (posisi
+     * uang: paid / ditransfer / settled).
+     */
+    private function scoped(Request $request, bool $withStatus = true)
     {
         $data = $request->validate([
             'mode' => ['sometimes', 'in:ytd,bulan'],
             'year' => ['sometimes', 'integer', 'min:2000', 'max:2100'],
             'month' => ['required_if:mode,bulan', 'integer', 'min:1', 'max:12'],
             'vihara_id' => ['sometimes', 'integer', 'exists:viharas,id'],
+            'cari' => ['sometimes', 'nullable', 'string', 'max:100'],
+            'kategori' => ['sometimes', 'nullable', 'in:dana_operasional,dana_paramita,dana_bhikkhu,dana_perayaan'],
+            'status' => ['sometimes', 'nullable', 'in:' . implode(',', array_keys(KmDonation::STATUS_LABELS))],
         ]);
+        $cari = trim((string) ($data['cari'] ?? ''));
+        $like = '%' . addcslashes($cari, '%_\\') . '%';
         $viharaIds = ViharaScopeService::readFilterIds($request);
 
         $mode = $data['mode'] ?? 'ytd';
@@ -187,6 +209,16 @@ class KmProgramController extends Controller
             ->join('penerimaan as p', 'p.id', '=', 'km_donations.penerimaan_id')
             ->where('p.status', 'posted')
             ->whereBetween('p.date', [$start->toDateString(), $end->toDateString()])
-            ->when($viharaIds !== null, fn ($q) => $q->whereIn('km_donations.vihara_id', $viharaIds));
+            ->when($viharaIds !== null, fn ($q) => $q->whereIn('km_donations.vihara_id', $viharaIds))
+            ->when(! empty($data['kategori']), fn ($q) => $q->where('km_donations.category', $data['kategori']))
+            ->when($withStatus && ! empty($data['status']), fn ($q) => $q->where('km_donations.status', $data['status']))
+            ->when($cari !== '', fn ($q) => $q->where(fn ($w) => $w
+                ->where('km_donations.ref', 'ilike', $like)
+                ->orWhere('p.code', 'ilike', $like)
+                ->orWhere('km_donations.donor_name', 'ilike', $like)
+                ->orWhere('km_donations.donor_phone', 'ilike', $like)
+                ->orWhere('km_donations.name', 'ilike', $like)
+                ->orWhereIn('km_donations.program_group_id', KmProgramGroup::query()
+                    ->select('id')->where('name', 'ilike', $like))));
     }
 }

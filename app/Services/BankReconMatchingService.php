@@ -88,25 +88,14 @@ class BankReconMatchingService
         // Transfer settlement KM (net) ke rekening ini: yang masih menunggu
         // rekon (tanpa batas awal periode — transfer bulan lalu yang belum
         // tercocokkan tetap boleh dicocokkan), plus yang sudah dibukukan
-        // lewat baris koran run ini.
-        $run->loadMissing('bankAccount');
-        $rekening = $run->bankAccount;
+        // lewat baris koran run ini. Hanya settlement yang rekening tujuannya
+        // persis rekening ini — tidak pernah "rekening mana pun".
         $runLineIds = $run->bankLines()->pluck('id')->all();
         $settlements = KmSettlement::query()
-            ->where(function ($q) use ($bankId, $rekening, $end) {
+            ->where(function ($q) use ($bankId, $end) {
                 $q->where('status', KmSettlement::STATUS_MENUNGGU_REKON)
                     ->where('settled_at', '<=', "{$end} 23:59:59")
-                    ->where(function ($w) use ($bankId, $rekening) {
-                        $w->where('bank_account_id', $bankId);
-                        // Rekening tujuan tak dikenali saat webhook → boleh
-                        // dicocokkan ke rekening mana pun yang dipakai vihara itu.
-                        if ($rekening !== null) {
-                            $w->orWhere(function ($n) use ($rekening) {
-                                $n->whereNull('bank_account_id')
-                                    ->whereIn('vihara_id', self::viharaPenggunaRekening($rekening));
-                            });
-                        }
-                    });
+                    ->where('bank_account_id', $bankId);
             })
             ->when($runLineIds !== [], fn ($q) => $q->orWhereIn('bank_statement_line_id', $runLineIds))
             ->get(['id', 'ref', 'net', 'settled_at']);

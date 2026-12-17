@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\KmPendingEvent;
+use App\Models\Vihara;
 use App\Services\KmViharaResolver;
 use App\Services\KmWebhookProcessor;
 use Illuminate\Http\JsonResponse;
@@ -27,6 +28,10 @@ use Illuminate\Validation\Rule;
  *    (Dr 7140 / Kr 1160) + uang masuk (Dr rekening / Kr 1160) dibuat saat
  *    rekonsiliasi bank yang mencocokkan transfernya (berita = kode group)
  *    diselesaikan; baru di situ donasi menjadi settled.
+ *
+ * Rekening tujuan settlement harus rekening aktif organisasi itu di Master
+ * Rekening. Tidak cocok → settlement ditahan (status gagal + alasannya) dan
+ * tidak dicatat sampai admin membereskan rekeningnya lalu memproses ulang.
  *
  * Organisasi KM yang belum dipetakan (ULID tidak dikenal) → event ditahan
  * di km_pending_events dan dijawab 202; diproses saat admin memetakannya
@@ -140,6 +145,14 @@ class KmWebhookController extends Controller
             }
 
             [$status, $body] = $process($vihara);
+
+            // Rekening tujuan settlement tidak terdaftar: tahan dengan
+            // alasannya (bukan tolak), supaya admin bisa memperbaiki master
+            // rekening lalu memproses ulang dari panel event tertahan.
+            if ($status === 422 && isset($body['errors'][KmWebhookProcessor::FIELD_REKENING])) {
+                return $this->hold($type, $data, $ulid, $amount, $vihara, $body['message']);
+            }
+
             if ($status === 201) {
                 $body['vihara_linked'] = $resolved['linked'];
             }
@@ -148,7 +161,13 @@ class KmWebhookController extends Controller
         });
     }
 
-    private function hold(string $type, array $data, string $ulid, float $amount): JsonResponse
+    /**
+     * Simpan event di km_pending_events. Tanpa $alasan: organisasinya belum
+     * dipetakan (status menunggu). Dengan $alasan: organisasinya dikenal
+     * tetapi datanya perlu dibereskan admin dulu (status gagal + alasannya;
+     * tidak menahan event lain organisasi itu).
+     */
+    private function hold(string $type, array $data, string $ulid, float $amount, ?Vihara $vihara = null, ?string $alasan = null): JsonResponse
     {
         try {
             // Savepoint: bentrok unik (ref sama dikirim bersamaan) tidak
@@ -161,7 +180,9 @@ class KmWebhookController extends Controller
                 'vihara_name' => $data['vihara_name'] ?? null,
                 'amount' => $amount,
                 'payload' => $data,
-                'status' => KmPendingEvent::STATUS_MENUNGGU,
+                'status' => $alasan === null ? KmPendingEvent::STATUS_MENUNGGU : KmPendingEvent::STATUS_GAGAL,
+                'last_error' => $alasan,
+                'vihara_id' => $vihara?->id,
             ]));
         } catch (UniqueConstraintViolationException) {
             $existing = KmPendingEvent::query()->where('event_type', $type)->where('ref', $data['ref'])->firstOrFail();
@@ -169,7 +190,9 @@ class KmWebhookController extends Controller
             return $this->heldResponse($existing, true);
         }
 
-        Log::warning('KM webhook ditahan: organisasi KM belum dipetakan — petakan di Master Organisasi', [
+        Log::warning($alasan === null
+            ? 'KM webhook ditahan: organisasi KM belum dipetakan — petakan di Master Organisasi'
+            : 'KM webhook ditahan: ' . $alasan, [
             'event_type' => $type, 'ref' => $data['ref'], 'km_ulid' => $ulid,
             'vihara_code' => $event->vihara_code, 'vihara_name' => $event->vihara_name,
         ]);
@@ -184,9 +207,11 @@ class KmWebhookController extends Controller
             'already_pending' => $already,
             'pending_event_id' => $event->id,
             'pending_status' => $event->status,
-            'message' => $event->status === KmPendingEvent::STATUS_DITOLAK
-                ? 'Event ini ditolak admin Finance Organisasi (organisasi/datanya bukan milik environment ini) dan tidak akan dicatat.'
-                : 'Organisasi KM belum dipetakan di Finance Organisasi; event disimpan dan diproses setelah dipetakan.',
+            'message' => match (true) {
+                $event->status === KmPendingEvent::STATUS_DITOLAK => 'Event ini ditolak admin Finance Organisasi (organisasi/datanya bukan milik environment ini) dan tidak akan dicatat.',
+                $event->last_error !== null => 'Event ditahan Finance Organisasi: ' . $event->last_error,
+                default => 'Organisasi KM belum dipetakan di Finance Organisasi; event disimpan dan diproses setelah dipetakan.',
+            },
         ], 202);
     }
 }

@@ -21,6 +21,13 @@ use Illuminate\Support\Facades\DB;
  */
 class KmWebhookProcessor
 {
+    /**
+     * Field error untuk rekening tujuan settlement yang tidak terdaftar.
+     * Webhook menahan event dengan error ini (bukan menolaknya), supaya
+     * admin bisa memperbaiki master rekening lalu memproses ulang.
+     */
+    public const FIELD_REKENING = 'settlement.bank_account_number';
+
     /** Donasi sudah pernah diproses → body "already_processed", selain itu null. */
     public static function alreadyDonation(array $data): ?array
     {
@@ -173,11 +180,20 @@ class KmWebhookProcessor
             return self::unprocessable('settlement.net', 'Net harus sama dengan gross dikurangi komisi.');
         }
 
-        // Rekening tujuan payout: cocokkan digit-only ke master rekening
-        // organisasi; tidak ketemu → null. Ini hanya rekening YANG
-        // DIHARAPKAN — rekening sebenarnya ditentukan saat transfernya
-        // dicocokkan di rekonsiliasi.
-        $bankAccount = self::matchBankAccount($vihara, $data['bank_account_number'] ?? null);
+        // Rekening tujuan payout harus persis rekening aktif organisasi ini
+        // di Master Rekening. Tidak cocok / tidak dikirim → jangan dicatat:
+        // uangnya mungkin dikirim ke rekening yang salah. Settlement hanya
+        // bisa direkonsiliasi di rekening tujuannya ini.
+        $nomor = trim((string) ($data['bank_account_number'] ?? ''));
+        $bankAccount = self::matchBankAccount($vihara, $nomor);
+        if ($bankAccount === null) {
+            $org = "{$vihara->code} — {$vihara->name}";
+
+            return self::unprocessable(self::FIELD_REKENING, $nomor === ''
+                ? "Finance KM tidak mengirim nomor rekening tujuan untuk {$data['ref']}. Settlement tidak dicatat sampai rekeningnya jelas."
+                : "Rekening tujuan {$nomor} tidak terdaftar sebagai rekening aktif {$org} di Master Rekening. "
+                    . 'Pastikan nomor rekening yang benar, perbaiki di Master Rekening atau di Finance KM, lalu proses ulang.');
+        }
 
         $settledAt = Carbon::parse($data['settled_at']);
         $komisi = round((float) $data['komisi'], 2);
@@ -190,7 +206,7 @@ class KmWebhookProcessor
             $settlement = KmSettlement::create([
                 'ref' => $data['ref'],
                 'vihara_id' => $vihara->id,
-                'bank_account_id' => $bankAccount?->id,
+                'bank_account_id' => $bankAccount->id,
                 'gross' => $data['gross'],
                 'komisi' => $komisi,
                 'net' => $net,
@@ -213,7 +229,7 @@ class KmWebhookProcessor
             'journal_entry_id' => null,
             'komisi_pembayaran_id' => null,
             'donations_ditransfer' => $donations->count(),
-            'bank_matched' => $bankAccount !== null,
+            'bank_matched' => true,
         ]];
     }
 
@@ -224,15 +240,12 @@ class KmWebhookProcessor
     }
 
     /**
-     * Cocokkan nomor rekening payload ke rekening yang boleh dipakai
+     * Cocokkan nomor rekening payload ke rekening AKTIF yang boleh dipakai
      * organisasi itu (milik yayasannya, FV-36) — perbandingan digit-only,
-     * "6280-3488-88" == "628034888 8".
-     *
-     * Tidak ketemu / tidak dikirim → null: rekening tujuan belum diketahui,
-     * dan transfernya boleh dicocokkan di rekonsiliasi rekening mana pun yang
-     * dipakai organisasi itu (lihat BankReconMatchingService::systemRows).
+     * "6280-3488-88" == "628034888 8". Harus sama persis; tidak ketemu /
+     * tidak dikirim → null, dan settlement ditahan.
      */
-    private static function matchBankAccount(Vihara $vihara, ?string $number): ?ViharaBankAccount
+    public static function matchBankAccount(Vihara $vihara, ?string $number): ?ViharaBankAccount
     {
         $digits = $number !== null ? preg_replace('/\D+/', '', $number) : '';
         if ($digits === '') {
@@ -241,7 +254,8 @@ class KmWebhookProcessor
 
         return ViharaBankAccount::query()
             ->usableByVihara($vihara->id)
-            ->orderByDesc('active')->orderBy('id')
+            ->where('active', true)
+            ->orderBy('id')
             ->get()
             ->first(fn (ViharaBankAccount $a) => preg_replace('/\D+/', '', (string) $a->account_number) === $digits);
     }

@@ -245,7 +245,7 @@ rekening bank vihara. Vihara Finance otomatis:
 | `vihara_ulid`         | string(26)\|null | ULID organisasi KM (lihat Pencocokan vihara)                         |
 | `vihara_code`         | string\|null  | kode vihara di KM; wajib bila `vihara_ulid` kosong                      |
 | `vihara_name`         | string\|null  | nama organisasi di KM                                                   |
-| `bank_account_number` | string\|null  | dicocokkan digit-only ke master rekening vihara (lihat catatan)         |
+| `bank_account_number` | string        | wajib cocok dengan rekening aktif organisasi di Master Rekening (lihat catatan) |
 | `gross`               | number > 0    | wajib, **harus** = Σ amount donasi di `km_donation_ids` → selain itu `422` |
 | `komisi`              | number ≥ 0    | wajib                                                                   |
 | `net`                 | number ≥ 0    | wajib, **harus** = `gross − komisi` → selain itu `422`                  |
@@ -257,9 +257,19 @@ via `donations/paid`), milik vihara yang sama, dan berstatus `paid` (belum
 pernah di-settle).
 
 **Catatan rekening:** `bank_account_number` dibandingkan digit-only
-(`6280-3488-88` == `628034888 8`) terhadap master rekening vihara. Tidak
-ketemu → **fallback** rekening aktif pertama vihara + respons
-`"bank_matched": false` (request tetap sukses).
+(`6280-3488-88` == `628034888 8`) terhadap rekening **aktif** organisasi itu di
+Master Rekening Finance Organisasi. Harus cocok persis — tidak ada fallback.
+Kosong / tidak cocok:
+
+- dengan `vihara_ulid`: event **ditahan** (`202`, `pending_status: "gagal"`,
+  `message` berisi alasannya) dan tidak dicatat. Admin membereskan rekeningnya
+  (di Master Rekening atau di Finance KM) lalu memproses ulang dari panel event
+  KM tertahan di Master Organisasi.
+- tanpa `vihara_ulid` (payload lama): `422` dengan error
+  `settlement.bank_account_number`.
+
+Settlement yang tercatat hanya bisa dicocokkan di rekonsiliasi rekening
+tujuannya itu.
 
 ### Responses
 

@@ -9,13 +9,14 @@ use App\Models\KmDonation;
 use App\Models\KmSettlement;
 use App\Models\Pembayaran;
 use App\Models\ReconciliationRun;
+use App\Models\User;
 use Illuminate\Support\Facades\DB;
 
 /**
  * Pembukuan settlement KM yang transfernya sudah terbukti di rekening koran.
  *
- * Dipanggil saat rekonsiliasi bank diselesaikan, untuk tiap baris rekening
- * koran yang dicocokkan ke settlement KM (matched_type = km_settlement):
+ * Dipanggil saat pasangan rekonsiliasi di-approve (RekonPosting), untuk baris
+ * rekening koran yang dicocokkan ke settlement KM (matched_type = km_settlement):
  *
  *  1. Komisi platform → pembayaran posted, JE Dr 7140 / Kr 1160.
  *  2. Uang masuk rekening → JE Dr akun COA rekening yang direkonsiliasi /
@@ -122,8 +123,52 @@ class KmSettlementPosting
                 'updated_at' => now(),
             ]);
 
-            // Kabari KM bahwa donasi ini sudah direkon (dikirim sesudah rekon selesai).
+            // Kabari KM bahwa donasi ini sudah direkon (dikirim sesudah approve).
             KmRekonNotifier::enqueue($settlement, $line->date->toDateString());
+        });
+    }
+
+    /**
+     * Batal approve: kebalikan post(). Pembayaran komisi dibatalkan (jurnal
+     * pembalik), jurnal uang masuk dibalik, settlement kembali menunggu rekon,
+     * donasinya kembali "ditransfer", dan KM dikabari (atau kabar "sudah
+     * direkon" yang belum terkirim dibuang).
+     */
+    public static function batalkan(KmSettlement $settlement, User $user, string $alasan): void
+    {
+        if ($settlement->status !== KmSettlement::STATUS_SETTLED) {
+            return;
+        }
+        $sebab = "Batal rekon {$settlement->ref} — {$alasan}";
+
+        DB::transaction(function () use ($settlement, $user, $sebab, $alasan) {
+            if ($settlement->komisi_pembayaran_id !== null) {
+                $pembayaran = Pembayaran::find($settlement->komisi_pembayaran_id);
+                if ($pembayaran !== null && $pembayaran->voided_at === null) {
+                    VoidService::void($pembayaran, $user, $sebab, 'Pembayaran komisi');
+                }
+            }
+            if ($settlement->journal_entry_id !== null) {
+                $jurnal = JournalEntry::find($settlement->journal_entry_id);
+                if ($jurnal !== null) {
+                    RekonPosting::balikJurnal($jurnal, $user, $sebab);
+                }
+            }
+
+            $settlement->update([
+                'status' => KmSettlement::STATUS_MENUNGGU_REKON,
+                'bank_statement_line_id' => null,
+                'reconciled_at' => null,
+                'journal_entry_id' => null,
+                'komisi_pembayaran_id' => null,
+            ]);
+            KmDonation::query()->where('settlement_id', $settlement->id)->update([
+                'status' => KmDonation::STATUS_DITRANSFER,
+                'settled_at' => null,
+                'updated_at' => now(),
+            ]);
+
+            KmRekonNotifier::batalkan($settlement, $alasan);
         });
     }
 

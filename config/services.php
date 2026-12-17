@@ -19,7 +19,8 @@ return [
     ],
 
     // KM API (aplikasi KalyanaMitta) — kabar settlement sudah direkon
-    // (POST {url}/api/v1/vihara-finance/donations/reconciled). token = env
+    // (POST {url}/api/v1/vihara-finance/donations/reconciled) dan pembatalannya
+    // (POST {url}/api/v1/vihara-finance/donations/unreconciled). token = env
     // VIHARA_FINANCE_INBOUND_TOKEN di KM API. Saklar default mati.
     'km_api' => [
         'url' => env('KM_API_URL', ''),

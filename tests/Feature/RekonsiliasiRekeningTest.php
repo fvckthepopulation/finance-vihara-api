@@ -340,4 +340,53 @@ class RekonsiliasiRekeningTest extends TestCase
             ->assertJsonPath('notes', 'Bunga bank belum dijurnal, menunggu bukti.')
             ->assertJsonPath('adjusted_balance', '50000.00');
     }
+
+    public function test_penyesuaian_di_approve_langsung_dijurnal_dan_batal_approve_membaliknya(): void
+    {
+        $run = $this->buatRun($this->mandiri, '2026-07');
+        $this->barisKoran($run, '2026-07-31', 'keluar', 6500);
+        $lineId = (int) DB::table('bank_statement_lines')->where('reconciliation_run_id', $run)->value('id');
+        $this->postJson("/api/reconciliation/{$run}/lines/{$lineId}/penyesuaian", [
+            'vihara_id' => $this->vvg->id,
+            'account_code' => '6200',
+        ])->assertOk();
+
+        $this->postJson("/api/reconciliation/{$run}/approve", ['pairs' => [['line_id' => $lineId]]])
+            ->assertOk()->assertJsonPath('approved', 1);
+        $this->assertSame(1, DB::table('journal_entries')->where('reference_type', 'penyesuaian_rekon')->count());
+        $this->assertEqualsWithDelta(-6500, \App\Services\RekeningJurnal::saldoPerRekening()[$this->mandiri->id] ?? 0, 0.001);
+        $this->assertSame('in_progress', DB::table('reconciliation_runs')->where('id', $run)->value('status'));
+
+        // Sudah dijurnal → penandaan & run tidak bisa dibuang begitu saja.
+        $this->deleteJson("/api/reconciliation/{$run}/lines/{$lineId}/penyesuaian")->assertStatus(422);
+        $this->deleteJson("/api/reconciliation/{$run}")->assertStatus(422);
+
+        $this->postJson("/api/reconciliation/{$run}/batal-approve", ['line_id' => $lineId, 'alasan' => 'Salah akun'])->assertOk();
+        $this->assertSame(1, DB::table('journal_entries')->where('reference_type', 'penyesuaian_rekon_void')->count());
+        $this->assertNotNull(DB::table('journal_entries')->where('reference_type', 'penyesuaian_rekon')->value('voided_at'));
+        $this->assertEqualsWithDelta(0, \App\Services\RekeningJurnal::saldoPerRekening()[$this->mandiri->id] ?? 0, 0.001);
+        $beban = (float) DB::table('journal_lines as l')->join('journal_entries as e', 'e.id', '=', 'l.journal_entry_id')
+            ->where('e.status', 'posted')->where('l.account_code', '6200')->selectRaw('SUM(l.debit) - SUM(l.credit) AS s')->value('s');
+        $this->assertEqualsWithDelta(0, $beban, 0.001);
+
+        // Kembali "tersimpan": penandaannya bisa diganti / dilepas.
+        $this->deleteJson("/api/reconciliation/{$run}/lines/{$lineId}/penyesuaian")->assertOk();
+    }
+
+    public function test_selesai_meng_approve_pasangan_yang_tersisa(): void
+    {
+        $run = $this->buatRun($this->mandiri, '2026-07');
+        $this->barisKoran($run, '2026-07-31', 'keluar', 6500);
+        $lineId = (int) DB::table('bank_statement_lines')->where('reconciliation_run_id', $run)->value('id');
+        $this->postJson("/api/reconciliation/{$run}/lines/{$lineId}/penyesuaian", [
+            'vihara_id' => $this->vvg->id,
+            'account_code' => '6200',
+        ])->assertOk();
+
+        $this->postJson("/api/reconciliation/{$run}/complete", ['bank_closing_balance' => -6500])->assertOk();
+        $this->assertNotNull(DB::table('bank_statement_lines')->where('id', $lineId)->value('approved_at'));
+        $this->assertSame(1, DB::table('journal_entries')->where('reference_type', 'penyesuaian_rekon')->count());
+        // Run selesai → tidak bisa dibatalkan lagi.
+        $this->postJson("/api/reconciliation/{$run}/batal-approve", ['line_id' => $lineId, 'alasan' => 'Terlambat'])->assertStatus(422);
+    }
 }

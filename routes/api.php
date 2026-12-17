@@ -205,7 +205,7 @@ Route::middleware(['auth:sanctum', 'user.aktif'])->group(function () {
     Route::post('/reconciliation/{reconciliation}/lines', [ReconciliationController::class, 'storeLine'])->middleware('can:reconcile.import');
     Route::delete('/reconciliation/{reconciliation}/lines/{line}', [ReconciliationController::class, 'destroyLine'])->middleware('can:reconcile.import');
     // Setoran kas tunai (FV-52): menandai butuh izin mencocokkan; jurnalnya
-    // baru dibuat saat rekonsiliasi diselesaikan (reconcile.finalize).
+    // baru dibuat saat pasangannya di-approve (reconcile.finalize).
     Route::post('/reconciliation/{reconciliation}/lines/{line}/setoran-tunai', [ReconciliationController::class, 'tandaiSetoranTunai'])->middleware('can:reconcile.match');
     Route::delete('/reconciliation/{reconciliation}/lines/{line}/setoran-tunai', [ReconciliationController::class, 'batalkanSetoranTunai'])->middleware('can:reconcile.match');
     Route::post('/reconciliation/{reconciliation}/lines/{line}/penyesuaian', [ReconciliationController::class, 'tandaiPenyesuaian'])->middleware('can:reconcile.match');
@@ -214,6 +214,9 @@ Route::middleware(['auth:sanctum', 'user.aktif'])->group(function () {
     Route::post('/reconciliation/{reconciliation}/match', [ReconciliationController::class, 'match'])->middleware('can:reconcile.match');
     Route::post('/reconciliation/{reconciliation}/unmatch', [ReconciliationController::class, 'unmatch'])->middleware('can:reconcile.match');
     Route::post('/reconciliation/{reconciliation}/apply-matches', [ReconciliationController::class, 'applyMatches'])->middleware('can:reconcile.match');
+    Route::post('/reconciliation/{reconciliation}/approve', [ReconciliationController::class, 'approve'])->middleware('can:reconcile.finalize');
+    Route::post('/reconciliation/{reconciliation}/batal-approve', [ReconciliationController::class, 'batalApprove'])->middleware('can:reconcile.finalize');
+    Route::post('/reconciliation/{reconciliation}/tolak-saran', [ReconciliationController::class, 'tolakSaran'])->middleware('can:reconcile.match');
     Route::get('/reconciliation/{reconciliation}/suggestions', [ReconciliationController::class, 'suggestions'])->middleware('can:reconcile.view');
     Route::post('/reconciliation/{reconciliation}/complete', [ReconciliationController::class, 'complete'])->middleware('can:reconcile.finalize');
     Route::delete('/reconciliation/{reconciliation}', [ReconciliationController::class, 'destroy'])->middleware('can:reconcile.import');

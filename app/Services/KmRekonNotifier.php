@@ -13,9 +13,12 @@ use Throwable;
  * "Selesai" di aplikasi KM.
  *
  *  - enqueue()       dipanggil KmSettlementPosting saat settlement dibukukan
- *                    (dalam transaksi yang sama) — satu baris per settlement.
- *  - kirimTertunda() mengirim baris pending; dipanggil sesudah rekonsiliasi
- *                    selesai dan oleh command km:kirim-kabar-rekon (terjadwal).
+ *                    (approve rekonsiliasi, dalam transaksi yang sama).
+ *  - batalkan()      dipanggil saat approve-nya dibatalkan: kabar yang belum
+ *                    terkirim dibuang, yang sudah terkirim disusul kabar
+ *                    "unreconciled" (PATH_BATAL).
+ *  - kirimTertunda() mengirim baris pending; dipanggil sesudah approve /
+ *                    batal approve dan oleh command km:kirim-kabar-rekon.
  *  - backfill()      mengantrekan settlement settled yang belum punya baris.
  *
  * Saklar services.km_api.recon_feedback_enabled (KM_RECON_FEEDBACK_ENABLED,
@@ -26,24 +29,77 @@ class KmRekonNotifier
 {
     public const PATH = '/api/v1/vihara-finance/donations/reconciled';
 
-    public static function enqueue(KmSettlement $settlement, string $reconciledDate): KmRekonOutbox
-    {
-        $ids = $settlement->donations()->pluck('km_donation_id')
-            ->map(fn ($v) => (int) $v)->sort()->values()->all();
+    /** Kabar pembatalan: donasinya kembali "belum selesai" di aplikasi KM. */
+    public const PATH_BATAL = '/api/v1/vihara-finance/donations/unreconciled';
 
-        return KmRekonOutbox::firstOrCreate(
-            ['km_settlement_id' => $settlement->id],
-            [
+    public static function enqueue(KmSettlement $settlement, string $reconciledDate): ?KmRekonOutbox
+    {
+        $terakhir = self::terakhir($settlement);
+        // Dibatalkan lalu di-approve lagi sebelum pembatalannya terkirim:
+        // keduanya saling meniadakan — KM tetap tahu "sudah direkon".
+        if ($terakhir?->jenis === KmRekonOutbox::JENIS_BATAL && $terakhir->status === KmRekonOutbox::STATUS_PENDING) {
+            $terakhir->delete();
+
+            return null;
+        }
+        if ($terakhir?->jenis === KmRekonOutbox::JENIS_REKON && $terakhir->status === KmRekonOutbox::STATUS_PENDING) {
+            return $terakhir;
+        }
+
+        return KmRekonOutbox::create([
+            'km_settlement_id' => $settlement->id,
+            'ref' => $settlement->ref,
+            'jenis' => KmRekonOutbox::JENIS_REKON,
+            'payload' => [
                 'ref' => $settlement->ref,
-                'payload' => [
-                    'ref' => $settlement->ref,
-                    'km_donation_ids' => $ids,
-                    'reconciled_at' => $reconciledDate,
-                ],
-                'status' => KmRekonOutbox::STATUS_PENDING,
-                'attempts' => 0,
+                'km_donation_ids' => self::donasi($settlement),
+                'reconciled_at' => $reconciledDate,
             ],
-        );
+            'status' => KmRekonOutbox::STATUS_PENDING,
+            'attempts' => 0,
+        ]);
+    }
+
+    /**
+     * Rekon settlement dibatalkan. Kabar "sudah direkon" yang belum terkirim
+     * cukup dibuang; yang sudah terkirim disusul kabar pembatalan.
+     */
+    public static function batalkan(KmSettlement $settlement, string $alasan): ?KmRekonOutbox
+    {
+        $terakhir = self::terakhir($settlement);
+        if ($terakhir === null || $terakhir->jenis === KmRekonOutbox::JENIS_BATAL) {
+            return null;
+        }
+        if ($terakhir->status === KmRekonOutbox::STATUS_PENDING) {
+            $terakhir->delete();
+
+            return null;
+        }
+
+        return KmRekonOutbox::create([
+            'km_settlement_id' => $settlement->id,
+            'ref' => $settlement->ref,
+            'jenis' => KmRekonOutbox::JENIS_BATAL,
+            'payload' => [
+                'ref' => $settlement->ref,
+                'km_donation_ids' => self::donasi($settlement),
+                'reason' => mb_substr($alasan, 0, 255),
+            ],
+            'status' => KmRekonOutbox::STATUS_PENDING,
+            'attempts' => 0,
+        ]);
+    }
+
+    private static function terakhir(KmSettlement $settlement): ?KmRekonOutbox
+    {
+        return KmRekonOutbox::query()->where('km_settlement_id', $settlement->id)->orderByDesc('id')->first();
+    }
+
+    /** @return array<int, int> */
+    private static function donasi(KmSettlement $settlement): array
+    {
+        return $settlement->donations()->pluck('km_donation_id')
+            ->map(fn ($v) => (int) $v)->sort()->values()->all();
     }
 
     public static function backfill(): int
@@ -94,7 +150,8 @@ class KmRekonNotifier
 
     private static function kirim(KmRekonOutbox $row): bool
     {
-        $url = rtrim((string) config('services.km_api.url'), '/').self::PATH;
+        $path = $row->jenis === KmRekonOutbox::JENIS_BATAL ? self::PATH_BATAL : self::PATH;
+        $url = rtrim((string) config('services.km_api.url'), '/').$path;
         $row->attempts = $row->attempts + 1;
         try {
             $res = Http::withToken((string) config('services.km_api.token'))

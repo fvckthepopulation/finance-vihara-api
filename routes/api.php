@@ -40,6 +40,7 @@ Route::prefix('webhooks/km')
     ->group(function () {
         Route::post('/donations/paid', [\App\Http\Controllers\Api\KmWebhookController::class, 'donationPaid']);
         Route::post('/settlements', [\App\Http\Controllers\Api\KmWebhookController::class, 'settlement']);
+        Route::get('/organizations/{ulid}/bank-accounts', [\App\Http\Controllers\Api\KmWebhookController::class, 'bankAccounts']);
     });
 
 Route::middleware(['auth:sanctum', 'user.aktif'])->group(function () {

@@ -12,6 +12,7 @@ use App\Models\Pembayaran;
 use App\Models\Penerimaan;
 use App\Models\User;
 use App\Models\Vihara;
+use App\Models\ViharaBankAccount;
 use Database\Seeders\BaselineEntityCoaSeeder;
 use Database\Seeders\RbacSeeder;
 use Database\Seeders\TransactionNameSeeder;
@@ -375,6 +376,7 @@ class KmWebhookTest extends TestCase
         $this->postJson('/api/webhooks/km/settlements', ['settlement' => [
             'ref' => 'KM-STL-260715-VVG-01',
             'vihara_code' => 'VVG',
+            'bank_account_number' => '6280-3488-88',
             'gross' => 500000,
             'komisi' => 0,
             'net' => 500000,
@@ -389,6 +391,7 @@ class KmWebhookTest extends TestCase
         $this->postJson('/api/webhooks/km/settlements', ['settlement' => [
             'ref' => 'KM-STL-260715-VVG-02',
             'vihara_code' => 'VVG',
+            'bank_account_number' => '6280-3488-88',
             'gross' => 500000,
             'komisi' => 0,
             'net' => 500000,
@@ -401,13 +404,41 @@ class KmWebhookTest extends TestCase
         $this->assertSame(1, KmSettlement::count());
     }
 
-    public function test_settlement_with_unknown_bank_account_falls_back(): void
+    public function test_settlement_tanpa_ulid_ke_rekening_tak_terdaftar_ditolak(): void
     {
         $this->postJson('/api/webhooks/km/donations/paid', $this->donationPayload(), $this->headers())
             ->assertStatus(201);
 
-        $res = $this->postJson('/api/webhooks/km/settlements', ['settlement' => [
-            'ref' => 'KM-STL-260715-VVG-03',
+        foreach (['1111-2222-33', null] as $nomor) {
+            $this->postJson('/api/webhooks/km/settlements', ['settlement' => [
+                'ref' => 'KM-STL-260715-VVG-03',
+                'vihara_code' => 'VVG',
+                'bank_account_number' => $nomor,
+                'gross' => 500000,
+                'komisi' => 5000,
+                'net' => 495000,
+                'settled_at' => '2026-07-15T17:00:00+07:00',
+                'km_donation_ids' => [123],
+            ]], $this->headers())
+                ->assertStatus(422)
+                ->assertJsonValidationErrors(['settlement.bank_account_number']);
+        }
+
+        $this->assertSame(0, KmSettlement::count());
+        $this->assertSame(KmDonation::STATUS_PAID, KmDonation::firstOrFail()->status);
+    }
+
+    public function test_settlement_ke_rekening_tak_terdaftar_ditahan_lalu_diproses_ulang(): void
+    {
+        $vvg = Vihara::where('code', 'VVG')->firstOrFail();
+        $vvg->update(['km_ulid' => self::ULID_A]);
+        $this->postJson('/api/webhooks/km/donations/paid', $this->donationPayload([
+            'vihara_ulid' => self::ULID_A,
+        ]), $this->headers())->assertStatus(201);
+
+        $payload = ['settlement' => [
+            'ref' => 'GRP-26071501',
+            'vihara_ulid' => self::ULID_A,
             'vihara_code' => 'VVG',
             'bank_account_number' => '1111-2222-33', // tak ada di master VVG
             'gross' => 500000,
@@ -415,12 +446,77 @@ class KmWebhookTest extends TestCase
             'net' => 495000,
             'settled_at' => '2026-07-15T17:00:00+07:00',
             'km_donation_ids' => [123],
-        ]], $this->headers())
-            ->assertStatus(201)
-            ->assertJson(['bank_matched' => false]);
+        ]];
+        $this->postJson('/api/webhooks/km/settlements', $payload, $this->headers())
+            ->assertStatus(202)
+            ->assertJson(['pending' => true, 'already_pending' => false, 'pending_status' => KmPendingEvent::STATUS_GAGAL]);
 
-        // Rekening tujuan belum diketahui — ditentukan saat dicocokkan di rekonsiliasi.
-        $this->assertNull(KmSettlement::findOrFail($res->json('settlement_id'))->bank_account_id);
+        // Tidak dicatat sama sekali: donasi tetap di KalyanaMitta.
+        $this->assertSame(0, KmSettlement::count());
+        $this->assertSame(KmDonation::STATUS_PAID, KmDonation::firstOrFail()->status);
+        $event = KmPendingEvent::firstOrFail();
+        $this->assertSame($vvg->id, $event->vihara_id);
+        $this->assertStringContainsString('Rekening tujuan 1111-2222-33 tidak terdaftar', $event->last_error);
+
+        // Kirim ulang → jawaban sama; donasi berikutnya tetap masuk.
+        $this->postJson('/api/webhooks/km/settlements', $payload, $this->headers())
+            ->assertStatus(202)->assertJson(['already_pending' => true]);
+        $this->postJson('/api/webhooks/km/donations/paid', $this->donationPayload([
+            'km_donation_id' => 124, 'ref' => 'KM-DON-26071502', 'vihara_ulid' => self::ULID_A,
+        ]), $this->headers())->assertStatus(201);
+
+        $this->loginAdmin();
+        $list = $this->getJson('/api/km-pending')->assertOk()->json('data');
+        $this->assertCount(1, $list);
+        $this->assertSame($vvg->id, $list[0]['linked_vihara']['id']);
+        $this->assertSame(1, $list[0]['failed_count']);
+
+        // Rekening yang tidak aktif tetap tidak diterima.
+        $rek = ViharaBankAccount::create([
+            'entity_id' => $vvg->entity_id, 'bank_name' => 'Bank BRI', 'account_number' => '1111222233',
+            'account_name' => $vvg->name, 'coa_account_code' => '1130', 'type' => 'bank', 'active' => false,
+        ]);
+        $this->postJson('/api/km-pending/' . self::ULID_A . '/map', ['vihara_id' => $vvg->id])
+            ->assertOk()->assertJson(['processed' => 0, 'failed' => 1]);
+        $this->assertSame(0, KmSettlement::count());
+
+        // Rekening dibereskan di Master Rekening → proses ulang berhasil.
+        $rek->update(['active' => true]);
+        $this->postJson('/api/km-pending/' . self::ULID_A . '/map', ['vihara_id' => $vvg->id])
+            ->assertOk()->assertJson(['processed' => 1, 'failed' => 0]);
+        $settlement = KmSettlement::where('ref', 'GRP-26071501')->firstOrFail();
+        $this->assertSame($rek->id, $settlement->bank_account_id);
+        $this->assertSame(KmDonation::STATUS_DITRANSFER, KmDonation::where('km_donation_id', 123)->value('status'));
+    }
+
+    public function test_settlement_hanya_muncul_di_rekonsiliasi_rekening_tujuannya(): void
+    {
+        $this->postJson('/api/webhooks/km/donations/paid', $this->donationPayload(), $this->headers())
+            ->assertStatus(201);
+        $this->postJson('/api/webhooks/km/settlements', ['settlement' => [
+            'ref' => 'GRP-26071502',
+            'vihara_code' => 'VVG',
+            'bank_account_number' => '6280-3488-88', // BCA VVG
+            'gross' => 500000,
+            'komisi' => 5000,
+            'net' => 495000,
+            'settled_at' => '2026-07-15T17:00:00+07:00',
+            'km_donation_ids' => [123],
+        ]], $this->headers())->assertStatus(201);
+
+        $this->loginAdmin();
+        $vvg = Vihara::where('code', 'VVG')->firstOrFail();
+        $settlementDiRun = function (string $nomor) use ($vvg): array {
+            $rek = ViharaBankAccount::where('entity_id', $vvg->entity_id)->where('account_number', $nomor)->firstOrFail();
+            $run = $this->postJson('/api/reconciliation', ['bank_account_id' => $rek->id, 'period_month' => '2026-07'])
+                ->assertStatus(201)->json('id');
+
+            return collect($this->getJson("/api/reconciliation/{$run}")->assertOk()->json('system_rows'))
+                ->where('type', 'km_settlement')->pluck('ref')->values()->all();
+        };
+
+        $this->assertSame(['GRP-26071502'], $settlementDiRun('6280-3488-88'));
+        $this->assertSame([], $settlementDiRun('1570-0122-5555-4')); // Mandiri VVG
     }
 
     // ------------------------------------------------------------------
@@ -474,6 +570,7 @@ class KmWebhookTest extends TestCase
             'gross' => 500000,
             'komisi' => 5000,
             'net' => 495000,
+            'bank_account_number' => '0099-1234-56',
             'settled_at' => '2026-07-15T17:00:00+07:00',
             'km_donation_ids' => [123],
         ], $overrides)];
@@ -535,12 +632,20 @@ class KmWebhookTest extends TestCase
         $this->assertSame(1, $list[0]['settlement_count']);
         $this->assertEquals(500000, $list[0]['donation_total']);
 
+        // Organisasi baru belum punya rekening: donasinya diproses,
+        // settlement-nya tertahan sampai rekening tujuannya terdaftar.
         $res = $this->postJson('/api/km-pending/' . strtolower(self::ULID_B) . '/map', [
             'entity_id' => $yp->id,
             'name' => 'Vihāra Dhammacakkhu',
-        ])->assertOk()->assertJson(['processed' => 2, 'failed' => 0]);
+        ])->assertOk()->assertJson(['processed' => 1, 'failed' => 1]);
 
         $baru = Vihara::where('km_ulid', self::ULID_B)->firstOrFail();
+        ViharaBankAccount::create([
+            'entity_id' => $yp->id, 'bank_name' => 'Bank BCA', 'account_number' => '0099123456',
+            'account_name' => $baru->name, 'coa_account_code' => '1130', 'type' => 'bank', 'active' => true,
+        ]);
+        $this->postJson('/api/km-pending/' . self::ULID_B . '/map', ['vihara_id' => $baru->id])
+            ->assertOk()->assertJson(['processed' => 1, 'failed' => 0]);
         $this->assertSame($yp->id, $baru->entity_id);
         $this->assertSame($baru->id, $res->json('vihara.id'));
 
@@ -695,6 +800,7 @@ class KmWebhookTest extends TestCase
             'ref' => 'GRP-26120001',
             'vihara_ulid' => self::ULID_A,
             'vihara_code' => 'V-009',
+            'bank_account_number' => '6280-3488-88',
             'gross' => 500000,
             'komisi' => 5000,
             'net' => 495000,
@@ -767,6 +873,47 @@ class KmWebhookTest extends TestCase
         $this->assertSame('021-555-0101', $p->fresh()->source_phone);
     }
 
+    public function test_rekening_organisasi_untuk_km(): void
+    {
+        $url = fn (string $ulid) => "/api/webhooks/km/organizations/{$ulid}/bank-accounts";
+
+        $this->getJson($url(self::ULID_A))->assertStatus(401);
+        $this->getJson($url(self::ULID_A), ['Authorization' => 'Bearer wrong-token'])->assertStatus(401);
+        $this->getJson($url('bukan-ulid'), $this->headers())->assertStatus(422);
+
+        // Belum tertaut → tidak menautkan otomatis.
+        $this->getJson($url(self::ULID_A), $this->headers())
+            ->assertOk()->assertExactJson(['mapped' => false, 'accounts' => []]);
+        $this->assertNull(Vihara::where('km_ulid', self::ULID_A)->first());
+
+        $vvg = Vihara::where('code', 'VVG')->firstOrFail();
+        $vvg->update(['km_ulid' => self::ULID_A]);
+        // Rekening nonaktif dan rekening yayasan lain tidak ikut.
+        ViharaBankAccount::create([
+            'entity_id' => $vvg->entity_id, 'bank_name' => 'Bank BRI', 'account_number' => '9999-0000-11',
+            'account_name' => $vvg->name, 'coa_account_code' => '1130', 'type' => 'bank', 'active' => false,
+        ]);
+        ViharaBankAccount::create([
+            'entity_id' => $this->yayasanKedua()->id, 'bank_name' => 'Bank BNI', 'account_number' => '7777-0000-22',
+            'account_name' => 'Yayasan Lain', 'coa_account_code' => '1130', 'type' => 'bank', 'active' => true,
+        ]);
+
+        $res = $this->getJson($url(strtolower(self::ULID_A)), $this->headers())
+            ->assertOk()
+            ->assertJson(['mapped' => true, 'vihara_code' => 'VVG']);
+        $nomor = collect($res->json('accounts'))->pluck('account_number')->sort()->values()->all();
+        $this->assertSame(['1570-0122-5555-4', '6280-3488-88'], $nomor);
+        $this->assertSame(
+            ['bank_name', 'account_number', 'account_holder'],
+            array_keys($res->json('accounts.0')),
+        );
+
+        // Setiap rekening di daftar ini diterima sebagai tujuan settlement.
+        foreach ($nomor as $n) {
+            $this->assertNotNull(\App\Services\KmWebhookProcessor::matchBankAccount($vvg, $n));
+        }
+    }
+
     public function test_waktu_bayar_dan_settlement_tersimpan_pada_saat_yang_sama(): void
     {
         // Malam hari WIB: kalau zona waktunya terbuang saat disimpan, server
@@ -777,6 +924,7 @@ class KmWebhookTest extends TestCase
         $res = $this->postJson('/api/webhooks/km/settlements', ['settlement' => [
             'ref' => 'GRP-26071501',
             'vihara_code' => 'VVG',
+            'bank_account_number' => '6280-3488-88',
             'gross' => 500000,
             'komisi' => 5000,
             'net' => 495000,

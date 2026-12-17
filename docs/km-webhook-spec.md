@@ -245,7 +245,7 @@ rekening bank vihara. Vihara Finance otomatis:
 | `vihara_ulid`         | string(26)\|null | ULID organisasi KM (lihat Pencocokan vihara)                         |
 | `vihara_code`         | string\|null  | kode vihara di KM; wajib bila `vihara_ulid` kosong                      |
 | `vihara_name`         | string\|null  | nama organisasi di KM                                                   |
-| `bank_account_number` | string\|null  | dicocokkan digit-only ke master rekening vihara (lihat catatan)         |
+| `bank_account_number` | string        | wajib cocok dengan rekening aktif organisasi di Master Rekening (lihat catatan) |
 | `gross`               | number > 0    | wajib, **harus** = Σ amount donasi di `km_donation_ids` → selain itu `422` |
 | `komisi`              | number ≥ 0    | wajib                                                                   |
 | `net`                 | number ≥ 0    | wajib, **harus** = `gross − komisi` → selain itu `422`                  |
@@ -257,9 +257,19 @@ via `donations/paid`), milik vihara yang sama, dan berstatus `paid` (belum
 pernah di-settle).
 
 **Catatan rekening:** `bank_account_number` dibandingkan digit-only
-(`6280-3488-88` == `628034888 8`) terhadap master rekening vihara. Tidak
-ketemu → **fallback** rekening aktif pertama vihara + respons
-`"bank_matched": false` (request tetap sukses).
+(`6280-3488-88` == `628034888 8`) terhadap rekening **aktif** organisasi itu di
+Master Rekening Finance Organisasi. Harus cocok persis — tidak ada fallback.
+Kosong / tidak cocok:
+
+- dengan `vihara_ulid`: event **ditahan** (`202`, `pending_status: "gagal"`,
+  `message` berisi alasannya) dan tidak dicatat. Admin membereskan rekeningnya
+  (di Master Rekening atau di Finance KM) lalu memproses ulang dari panel event
+  KM tertahan di Master Organisasi.
+- tanpa `vihara_ulid` (payload lama): `422` dengan error
+  `settlement.bank_account_number`.
+
+Settlement yang tercatat hanya bisa dicocokkan di rekonsiliasi rekening
+tujuannya itu.
 
 ### Responses
 
@@ -309,6 +319,38 @@ curl -s -X POST http://localhost:8500/api/webhooks/km/settlements \
     }
   }'
 ```
+
+---
+
+## 3. `GET /api/webhooks/km/organizations/{vihara_ulid}/bank-accounts`
+
+Rekening resmi organisasi di Master Rekening Finance Organisasi. Dipakai Finance
+KM untuk mengisi rekening organisasinya dan untuk mengecek rekening tujuan
+sebelum grouping/settle. Isinya **persis** rekening yang diterima sebagai
+`bank_account_number` settlement: rekening aktif yang boleh dipakai organisasi
+itu. Auth sama dengan webhook (Bearer `KM_WEBHOOK_TOKEN`).
+
+Hanya ULID yang sudah tertaut ke organisasi (`viharas.km_ulid`); endpoint ini
+tidak pernah menautkan otomatis.
+
+`200` — tertaut:
+
+```json
+{
+  "mapped": true,
+  "vihara_code": "V-002",
+  "vihara_name": "Pariyattidhamma STI",
+  "accounts": [
+    { "bank_name": "BCA", "account_number": "11223344", "account_holder": "Pariyattidhamma" }
+  ]
+}
+```
+
+`200` — belum tertaut: `{"mapped": false, "accounts": []}`
+
+`401` token salah · `422` format ULID salah.
+
+`account_number` apa adanya dari master; bandingkan digit-only.
 
 ---
 

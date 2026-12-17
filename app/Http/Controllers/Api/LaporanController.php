@@ -472,8 +472,15 @@ class LaporanController extends Controller
     {
         // Saldo net (debit − kredit) per akun: kumulatif SEBELUM periode +
         // mutasi DALAM periode. Kumulatif s/d akhir = penjumlahan keduanya.
-        $before = $this->netByAccount($viharaFilter, null, $beforeD);
-        $period = $this->netByAccount($viharaFilter, $startD, $endD);
+        //
+        // Jurnal saldo awal (je.saldo_awal) selalu disajikan sebagai saldo
+        // awal, walau tanggalnya jatuh di dalam periode (organisasi mulai
+        // memakai sistem di tengah tahun). Kalau ikut mutasi periode, saldo
+        // awalnya terbaca sebagai kenaikan aset neto dan arus kas, sehingga
+        // pendapatan − beban ≠ kenaikan. Saldo awal bertanggal SETELAH akhir
+        // periode tetap tidak ikut sama sekali.
+        $before = $this->netByAccount($viharaFilter, null, $beforeD, saldoAwalSampai: $endD);
+        $period = $this->netByAccount($viharaFilter, $startD, $endD, tanpaSaldoAwal: true);
         $cum = $before;
         foreach ($period as $code => $net) {
             $cum[$code] = ($cum[$code] ?? 0.0) + $net;
@@ -731,16 +738,29 @@ class LaporanController extends Controller
      * Net (debit − kredit) per account_code dari jurnal posted, difilter
      * vihara + rentang tanggal. Satu query agregat, tanpa loop per baris.
      *
+     * $saldoAwalSampai: ikutkan juga jurnal saldo awal s/d tanggal ini
+     * walau sesudah $to (dipakai untuk saldo awal periode).
+     * $tanpaSaldoAwal: buang jurnal saldo awal (dipakai untuk mutasi periode).
+     *
      * @return array<string, float>
      */
-    private function netByAccount(array $viharaFilter, ?string $from, ?string $to): array
-    {
+    private function netByAccount(
+        array $viharaFilter,
+        ?string $from,
+        ?string $to,
+        ?string $saldoAwalSampai = null,
+        bool $tanpaSaldoAwal = false,
+    ): array {
         return DB::table('journal_lines as jl')
             ->join('journal_entries as je', 'je.id', '=', 'jl.journal_entry_id')
             ->whereNotNull('je.posted_at')
             ->tap(fn ($q) => $this->applyViharaFilter($q, $viharaFilter))
             ->when($from, fn ($q) => $q->where('je.entry_date', '>=', $from))
-            ->when($to, fn ($q) => $q->where('je.entry_date', '<=', $to))
+            ->when($to && $saldoAwalSampai === null, fn ($q) => $q->where('je.entry_date', '<=', $to))
+            ->when($to && $saldoAwalSampai !== null, fn ($q) => $q->where(fn ($w) => $w
+                ->where('je.entry_date', '<=', $to)
+                ->orWhere(fn ($s) => $s->where('je.saldo_awal', true)->where('je.entry_date', '<=', $saldoAwalSampai))))
+            ->when($tanpaSaldoAwal, fn ($q) => $q->where('je.saldo_awal', false))
             ->groupBy('jl.account_code')
             ->selectRaw('jl.account_code AS code, SUM(jl.debit - jl.credit) AS net')
             ->pluck('net', 'code')
@@ -783,6 +803,8 @@ class LaporanController extends Controller
             ->whereNotNull('je.posted_at')
             ->tap(fn ($q) => $this->applyViharaFilter($q, $viharaFilter))
             ->whereBetween('je.entry_date', [$startD, $endD])
+            // Saldo awal sudah masuk kas awal ($before), bukan arus kas periode.
+            ->where('je.saldo_awal', false)
             ->whereIn('jl.account_code', self::KAS)
             // Bukan transfer internal: JE punya minimal satu baris non-KAS.
             ->whereExists(function ($q) use ($kasList) {

@@ -872,4 +872,45 @@ class KmWebhookTest extends TestCase
         $this->patchJson("/api/penerimaan/{$p->id}", ['source_phone' => '021-555-0101'])->assertOk();
         $this->assertSame('021-555-0101', $p->fresh()->source_phone);
     }
+
+    public function test_rekening_organisasi_untuk_km(): void
+    {
+        $url = fn (string $ulid) => "/api/webhooks/km/organizations/{$ulid}/bank-accounts";
+
+        $this->getJson($url(self::ULID_A))->assertStatus(401);
+        $this->getJson($url(self::ULID_A), ['Authorization' => 'Bearer wrong-token'])->assertStatus(401);
+        $this->getJson($url('bukan-ulid'), $this->headers())->assertStatus(422);
+
+        // Belum tertaut → tidak menautkan otomatis.
+        $this->getJson($url(self::ULID_A), $this->headers())
+            ->assertOk()->assertExactJson(['mapped' => false, 'accounts' => []]);
+        $this->assertNull(Vihara::where('km_ulid', self::ULID_A)->first());
+
+        $vvg = Vihara::where('code', 'VVG')->firstOrFail();
+        $vvg->update(['km_ulid' => self::ULID_A]);
+        // Rekening nonaktif dan rekening yayasan lain tidak ikut.
+        ViharaBankAccount::create([
+            'entity_id' => $vvg->entity_id, 'bank_name' => 'Bank BRI', 'account_number' => '9999-0000-11',
+            'account_name' => $vvg->name, 'coa_account_code' => '1130', 'type' => 'bank', 'active' => false,
+        ]);
+        ViharaBankAccount::create([
+            'entity_id' => $this->yayasanKedua()->id, 'bank_name' => 'Bank BNI', 'account_number' => '7777-0000-22',
+            'account_name' => 'Yayasan Lain', 'coa_account_code' => '1130', 'type' => 'bank', 'active' => true,
+        ]);
+
+        $res = $this->getJson($url(strtolower(self::ULID_A)), $this->headers())
+            ->assertOk()
+            ->assertJson(['mapped' => true, 'vihara_code' => 'VVG']);
+        $nomor = collect($res->json('accounts'))->pluck('account_number')->sort()->values()->all();
+        $this->assertSame(['1570-0122-5555-4', '6280-3488-88'], $nomor);
+        $this->assertSame(
+            ['bank_name', 'account_number', 'account_holder'],
+            array_keys($res->json('accounts.0')),
+        );
+
+        // Setiap rekening di daftar ini diterima sebagai tujuan settlement.
+        foreach ($nomor as $n) {
+            $this->assertNotNull(\App\Services\KmWebhookProcessor::matchBankAccount($vvg, $n));
+        }
+    }
 }

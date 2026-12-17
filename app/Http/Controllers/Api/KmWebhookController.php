@@ -103,6 +103,41 @@ class KmWebhookController extends Controller
             fn ($vihara) => KmWebhookProcessor::settlement($data, $vihara));
     }
 
+    /**
+     * GET /api/webhooks/km/organizations/{ulid}/bank-accounts — rekening
+     * resmi organisasi untuk Finance KM: KM memakainya untuk mengisi rekening
+     * organisasinya dan mengecek rekening tujuan sebelum grouping/settle.
+     * Isinya persis rekening yang diterima sebagai tujuan settlement.
+     * Hanya ULID yang sudah tertaut; tidak pernah menautkan otomatis.
+     */
+    public function bankAccounts(string $ulid): JsonResponse
+    {
+        $ulid = strtoupper(trim($ulid));
+        if (! preg_match('/^[0-9A-HJKMNP-TV-Z]{26}$/', $ulid)) {
+            $pesan = 'vihara_ulid tidak valid.';
+
+            return response()->json(['message' => $pesan, 'errors' => ['vihara_ulid' => [$pesan]]], 422);
+        }
+
+        $vihara = Vihara::query()->where('km_ulid', $ulid)->first();
+        if (! $vihara) {
+            return response()->json(['mapped' => false, 'accounts' => []]);
+        }
+
+        return response()->json([
+            'mapped' => true,
+            'vihara_code' => $vihara->code,
+            'vihara_name' => $vihara->name,
+            'accounts' => KmWebhookProcessor::rekeningSettlement($vihara)
+                ->map(fn ($a) => [
+                    'bank_name' => $a->bank_name,
+                    'account_number' => $a->account_number,
+                    'account_holder' => $a->account_name,
+                ])
+                ->values(),
+        ]);
+    }
+
     // ------------------------------------------------------------------
 
     /**

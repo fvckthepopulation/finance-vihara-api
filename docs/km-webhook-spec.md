@@ -322,6 +322,38 @@ curl -s -X POST http://localhost:8500/api/webhooks/km/settlements \
 
 ---
 
+## 3. `GET /api/webhooks/km/organizations/{vihara_ulid}/bank-accounts`
+
+Rekening resmi organisasi di Master Rekening Finance Organisasi. Dipakai Finance
+KM untuk mengisi rekening organisasinya dan untuk mengecek rekening tujuan
+sebelum grouping/settle. Isinya **persis** rekening yang diterima sebagai
+`bank_account_number` settlement: rekening aktif yang boleh dipakai organisasi
+itu. Auth sama dengan webhook (Bearer `KM_WEBHOOK_TOKEN`).
+
+Hanya ULID yang sudah tertaut ke organisasi (`viharas.km_ulid`); endpoint ini
+tidak pernah menautkan otomatis.
+
+`200` — tertaut:
+
+```json
+{
+  "mapped": true,
+  "vihara_code": "V-002",
+  "vihara_name": "Pariyattidhamma STI",
+  "accounts": [
+    { "bank_name": "BCA", "account_number": "11223344", "account_holder": "Pariyattidhamma" }
+  ]
+}
+```
+
+`200` — belum tertaut: `{"mapped": false, "accounts": []}`
+
+`401` token salah · `422` format ULID salah.
+
+`account_number` apa adanya dari master; bandingkan digit-only.
+
+---
+
 ## Alur akuntansi lengkap (contoh 1 donasi 500rb, komisi 5rb)
 
 | Event               | Jurnal                                        |

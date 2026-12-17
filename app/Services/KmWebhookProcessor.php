@@ -9,6 +9,7 @@ use App\Models\Penerimaan;
 use App\Models\Vihara;
 use App\Models\ViharaBankAccount;
 use Carbon\Carbon;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -252,12 +253,25 @@ class KmWebhookProcessor
             return null;
         }
 
+        return self::rekeningSettlement($vihara)
+            ->first(fn (ViharaBankAccount $a) => preg_replace('/\D+/', '', (string) $a->account_number) === $digits);
+    }
+
+    /**
+     * Rekening yang sah sebagai tujuan settlement KM untuk organisasi ini:
+     * rekening AKTIF yang boleh dipakai organisasi itu (milik yayasannya;
+     * tanpa organisasi pengguna = semua organisasi yayasan). Himpunan yang
+     * sama dibagikan ke Finance KM lewat endpoint rekening organisasi.
+     *
+     * @return Collection<int, ViharaBankAccount>
+     */
+    public static function rekeningSettlement(Vihara $vihara): Collection
+    {
         return ViharaBankAccount::query()
             ->usableByVihara($vihara->id)
             ->where('active', true)
             ->orderBy('id')
-            ->get()
-            ->first(fn (ViharaBankAccount $a) => preg_replace('/\D+/', '', (string) $a->account_number) === $digits);
+            ->get();
     }
 
     /** Sama dengan PenerimaanController::nextCode — RCV-YYMMNNN. */

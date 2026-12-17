@@ -27,6 +27,9 @@ class RekonsiliasiRekeningTest extends TestCase
 {
     use RefreshDatabase;
 
+    /** Payload selesai rekon untuk test yang tidak menguji saldo akhir. */
+    private const SELESAI = ['bank_closing_balance' => 0, 'konfirmasi_selisih' => true, 'notes' => 'uji'];
+
     private Vihara $vvg;
 
     private ViharaBankAccount $mandiri; // 1120, boleh dipakai semua vihara yayasan
@@ -174,8 +177,9 @@ class RekonsiliasiRekeningTest extends TestCase
         // …dan tidak lagi muncul sebagai belum cocok di run Juli.
         $this->assertNull(collect($this->barisSistem($runJuli))->firstWhere('type', 'jurnal_baris'));
 
-        $this->postJson("/api/reconciliation/{$runAgustus}/complete", [])->assertOk()
-            ->assertJsonPath('system_balance', '0.00');
+        // Saldo sistem = saldo buku rekening per 31 Agustus (bukan mutasi Agustus).
+        $this->postJson("/api/reconciliation/{$runAgustus}/complete", self::SELESAI)->assertOk()
+            ->assertJsonPath('system_balance', '-200000.00');
     }
 
     public function test_run_pertama_tidak_menyeret_transaksi_sebelum_rekonsiliasi_dipakai(): void
@@ -215,7 +219,7 @@ class RekonsiliasiRekeningTest extends TestCase
         $this->assertSame([], $detail->json('preview.only_koran'));
         $this->assertSame('6500.00', $detail->json('totals.sistem_keluar'));
 
-        $this->postJson("/api/reconciliation/{$run}/complete", [])->assertOk()
+        $this->postJson("/api/reconciliation/{$run}/complete", self::SELESAI)->assertOk()
             ->assertJsonPath('system_balance', '-6500.00');
 
         $je = DB::table('journal_entries')->where('reference_type', 'penyesuaian_rekon')->first();
@@ -260,7 +264,80 @@ class RekonsiliasiRekeningTest extends TestCase
         $this->assertNull($line->penyesuaian_account_code);
         $this->assertNull($line->penyesuaian_vihara_id);
 
-        $this->postJson("/api/reconciliation/{$run}/complete", [])->assertOk();
+        $this->postJson("/api/reconciliation/{$run}/complete", self::SELESAI)->assertOk();
         $this->assertSame(0, DB::table('journal_entries')->where('reference_type', 'penyesuaian_rekon')->count());
+    }
+
+    public function test_saldo_akhir_rekening_koran_wajib_dan_harus_sama_dengan_saldo_buku(): void
+    {
+        $m = $this->mandiri->id;
+        $this->jurnal('2026-07-05', [
+            ['account_code' => '1120', 'debit' => 1000000, 'credit' => 0, 'bank_account_id' => $m],
+            ['account_code' => '2110', 'debit' => 0, 'credit' => 1000000],
+        ])->assertStatus(201);
+        $this->jurnal('2026-07-31', [
+            ['account_code' => '6200', 'debit' => 200000, 'credit' => 0],
+            ['account_code' => '1120', 'debit' => 0, 'credit' => 200000, 'bank_account_id' => $m],
+        ])->assertStatus(201);
+        // Transaksi Agustus tidak ikut saldo per 31 Juli.
+        $this->jurnal('2026-08-03', [
+            ['account_code' => '1120', 'debit' => 70000, 'credit' => 0, 'bank_account_id' => $m],
+            ['account_code' => '2110', 'debit' => 0, 'credit' => 70000],
+        ])->assertStatus(201);
+
+        $run = $this->buatRun($this->mandiri, '2026-07');
+        $this->barisKoran($run, '2026-07-05', 'masuk', 1000000);
+        $this->postJson("/api/reconciliation/{$run}/apply-matches")->assertOk()->assertJsonPath('applied', 1);
+        // Biaya admin bank: jurnalnya baru dibuat saat selesai.
+        $this->barisKoran($run, '2026-07-31', 'keluar', 6500);
+        $adminId = (int) DB::table('bank_statement_lines')->where('reconciliation_run_id', $run)->where('credit', 6500)->value('id');
+        $this->postJson("/api/reconciliation/{$run}/lines/{$adminId}/penyesuaian", [
+            'vihara_id' => $this->vvg->id,
+            'account_code' => '6200',
+        ])->assertOk();
+
+        // Buku 31 Juli = 1.000.000 − 200.000 − 6.500 (proyeksi) = 793.500;
+        // pengeluaran 200.000 belum muncul di bank.
+        $this->getJson("/api/reconciliation/{$run}")->assertOk()
+            ->assertJsonPath('posisi_saldo.saldo_buku_akhir', 793500)
+            ->assertJsonPath('posisi_saldo.jurnal_saat_selesai', -6500)
+            ->assertJsonPath('posisi_saldo.belum_di_koran_masuk', 0)
+            ->assertJsonPath('posisi_saldo.belum_di_koran_keluar', 200000);
+
+        $this->postJson("/api/reconciliation/{$run}/complete", [])
+            ->assertStatus(422)->assertJsonValidationErrors('bank_closing_balance');
+        // Koran 900.000 − 200.000 = 700.000 ≠ 793.500.
+        $this->postJson("/api/reconciliation/{$run}/complete", ['bank_closing_balance' => 900000])
+            ->assertStatus(422)->assertJsonPath('selisih', -93500)
+            ->assertJsonValidationErrors('bank_closing_balance');
+        $this->postJson("/api/reconciliation/{$run}/complete", ['bank_closing_balance' => 900000, 'konfirmasi_selisih' => true])
+            ->assertStatus(422);
+        $this->assertSame(0, DB::table('journal_entries')->where('reference_type', 'penyesuaian_rekon')->count());
+        $this->assertSame('in_progress', DB::table('reconciliation_runs')->where('id', $run)->value('status'));
+
+        // Saldo koran 993.500 − 200.000 belum di bank = 793.500 → cocok.
+        $this->postJson("/api/reconciliation/{$run}/complete", ['bank_closing_balance' => 993500])->assertOk()
+            ->assertJsonPath('status', 'completed')
+            ->assertJsonPath('bank_closing_balance', '993500.00')
+            ->assertJsonPath('adjusted_balance', '793500.00')
+            ->assertJsonPath('system_balance', '793500.00');
+        $this->assertSame(1, DB::table('journal_entries')->where('reference_type', 'penyesuaian_rekon')->count());
+    }
+
+    public function test_selisih_saldo_boleh_diselesaikan_dengan_konfirmasi_dan_catatan(): void
+    {
+        $run = $this->buatRun($this->mandiri, '2026-07');
+        $this->postJson("/api/reconciliation/{$run}/complete", [
+            'bank_closing_balance' => 0,
+        ])->assertOk()->assertJsonPath('system_balance', '0.00');
+
+        $run = $this->buatRun($this->bca, '2026-07');
+        $this->postJson("/api/reconciliation/{$run}/complete", [
+            'bank_closing_balance' => 50000,
+            'konfirmasi_selisih' => true,
+            'notes' => 'Bunga bank belum dijurnal, menunggu bukti.',
+        ])->assertOk()
+            ->assertJsonPath('notes', 'Bunga bank belum dijurnal, menunggu bukti.')
+            ->assertJsonPath('adjusted_balance', '50000.00');
     }
 }

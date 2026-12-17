@@ -15,6 +15,7 @@ use App\Services\KmRekonNotifier;
 use App\Services\KmSettlementPosting;
 use App\Services\BankStatementImportService;
 use App\Services\PeriodLockService;
+use App\Services\RekeningJurnal;
 use App\Services\ViharaScopeService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -217,6 +218,12 @@ class ReconciliationController extends Controller
             'akun_lawan' => $this->akunLawan($reconciliation)
                 ->map(fn ($a) => ['code' => $a->code, 'name' => $a->name, 'type' => $a->type])
                 ->values(),
+            // Bahan cek saldo akhir sebelum rekonsiliasi diselesaikan.
+            'posisi_saldo' => $reconciliation->status === 'in_progress'
+                ? $this->posisiSaldo($reconciliation, $systemRows) + [
+                    'saran_belum_diterapkan' => count($preview['matched'] ?? []),
+                ]
+                : null,
             'totals' => [
                 'koran_masuk' => number_format((float) $lines->sum('debit'), 2, '.', ''),
                 'koran_keluar' => number_format((float) $lines->sum('credit'), 2, '.', ''),
@@ -690,23 +697,38 @@ class ReconciliationController extends Controller
         $this->assertInProgress($reconciliation);
 
         $data = $request->validate([
-            'bank_closing_balance' => ['nullable', 'numeric'],
-            'notes' => ['nullable', 'string'],
+            'bank_closing_balance' => ['required', 'numeric'],
+            'konfirmasi_selisih' => ['nullable', 'boolean'],
+            'notes' => ['nullable', 'string', 'max:1000'],
+        ], [
+            'bank_closing_balance.required' => 'Isi saldo akhir sesuai rekening koran bank.',
         ]);
-
-        $systemRows = BankReconMatchingService::dalamPeriode(
-            BankReconMatchingService::systemRows($reconciliation),
-        );
-        $systemBalance = array_sum(array_map(
-            fn ($r) => ($r['direction'] === 'masuk' ? 1 : -1) * (float) $r['amount'],
-            $systemRows,
-        ));
-        // Ditambah jurnal yang lahir dari baris koran bertanda (lihat show()).
-        $tanda = $reconciliation->bankLines()->whereIn('matched_type', BankStatementLine::TIPE_TANDA);
-        $systemBalance += (float) (clone $tanda)->sum('debit') - (float) (clone $tanda)->sum('credit');
 
         // Periode tutup buku dicek dulu, sebelum jurnal apa pun dibuat.
         $this->cekPeriodePenyesuaian($reconciliation);
+
+        // Kontrol akhir: saldo koran (disesuaikan dengan transaksi aplikasi
+        // yang belum muncul di bank) harus sama dengan saldo buku rekening per
+        // akhir periode. Dihitung SEBELUM jurnal dibuat — jurnal yang lahir
+        // saat selesai sudah ikut diproyeksikan.
+        $posisi = $this->posisiSaldo($reconciliation, BankReconMatchingService::systemRows($reconciliation));
+        $koran = (float) $data['bank_closing_balance'];
+        $koranDisesuaikan = $koran + $posisi['belum_di_koran_masuk'] - $posisi['belum_di_koran_keluar'];
+        $selisih = round($koranDisesuaikan - $posisi['saldo_buku_akhir'], 2);
+        $catatan = trim((string) ($data['notes'] ?? ''));
+        if (abs($selisih) >= 1 && (! ($data['konfirmasi_selisih'] ?? false) || $catatan === '')) {
+            $rp = fn (float $v) => 'Rp ' . number_format($v, 0, ',', '.');
+            $pesan = "Saldo rekening koran setelah disesuaikan ({$rp($koranDisesuaikan)}) berbeda {$rp(abs($selisih))} "
+                . "dari saldo buku per {$reconciliation->period_end->format('d-m-Y')} ({$rp($posisi['saldo_buku_akhir'])}). "
+                . 'Periksa mutasi yang belum dicocokkan, atau isi catatan alasannya dan konfirmasi untuk tetap menyelesaikan.';
+
+            return response()->json([
+                'message' => $pesan,
+                'errors' => ['bank_closing_balance' => [$pesan]],
+                'selisih' => $selisih,
+            ], 422);
+        }
+        $systemBalance = $posisi['saldo_buku_akhir'];
 
         // Jurnal setoran kas tunai dibuat DI SINI, bukan saat ditandai:
         // selama rekonsiliasi belum selesai, penandaannya masih boleh
@@ -723,9 +745,9 @@ class ReconciliationController extends Controller
         $reconciliation->update([
             'status' => 'completed',
             'system_balance' => $systemBalance,
-            'bank_closing_balance' => $data['bank_closing_balance'] ?? $reconciliation->bank_closing_balance,
-            'adjusted_balance' => $data['bank_closing_balance'] ?? $reconciliation->bank_closing_balance,
-            'notes' => $data['notes'] ?? $reconciliation->notes,
+            'bank_closing_balance' => $koran,
+            'adjusted_balance' => $koranDisesuaikan,
+            'notes' => $catatan !== '' ? $catatan : $reconciliation->notes,
             'completed_by' => $request->user()?->id,
             'completed_at' => now(),
         ]);
@@ -1118,9 +1140,63 @@ class ReconciliationController extends Controller
             'bank_opening_balance' => $run->bank_opening_balance,
             'bank_closing_balance' => $run->bank_closing_balance,
             'system_balance' => $run->system_balance,
+            'adjusted_balance' => $run->adjusted_balance,
             'notes' => $run->notes,
             'started_at' => $run->started_at?->toIso8601String(),
             'completed_at' => $run->completed_at?->toIso8601String(),
+        ];
+    }
+
+    /**
+     * Posisi saldo untuk kontrol akhir rekonsiliasi:
+     * - saldo_buku_akhir: saldo buku rekening per akhir periode (rumus
+     *   RekeningJurnal), ditambah jurnal yang baru dibuat saat run selesai
+     *   (settlement KM, setoran tunai, penyesuaian yang sudah dipasangkan).
+     * - belum_di_koran_masuk/keluar: transaksi aplikasi s.d. akhir periode
+     *   yang belum dipasangkan dengan rekening koran (selisih waktu).
+     * Saldo koran + masuk − keluar harus sama dengan saldo_buku_akhir.
+     *
+     * @param  array<int, array<string, mixed>>  $systemRows
+     * @return array{saldo_buku_akhir: float, jurnal_saat_selesai: float, belum_di_koran_masuk: float, belum_di_koran_keluar: float}
+     */
+    private function posisiSaldo(ReconciliationRun $run, array $systemRows): array
+    {
+        $akhir = $run->period_end->toDateString();
+        $buku = RekeningJurnal::saldoPerRekening($akhir)[$run->bank_account_id] ?? 0.0;
+
+        $tertunda = 0.0;
+        foreach ($run->bankLines()->whereNotNull('matched_type')->get() as $line) {
+            $mutasi = (float) $line->debit - (float) $line->credit;
+            if ($line->matched_type === BankStatementLine::TIPE_KM_SETTLEMENT) {
+                $settlement = KmSettlement::find($line->matched_id);
+                if ($settlement && $settlement->status !== KmSettlement::STATUS_SETTLED) {
+                    $tertunda += (float) $settlement->net;
+                }
+            } elseif ($line->matched_type === BankStatementLine::TIPE_SETORAN_TUNAI && $line->setoran_journal_entry_id === null) {
+                $tertunda += $mutasi;
+            } elseif ($line->matched_type === BankStatementLine::TIPE_PENYESUAIAN && $line->penyesuaian_journal_entry_id === null) {
+                $tertunda += $mutasi;
+            }
+        }
+
+        $masuk = 0.0;
+        $keluar = 0.0;
+        foreach ($systemRows as $r) {
+            if (($r['matched'] ?? false) || $r['date'] > $akhir) {
+                continue;
+            }
+            if ($r['direction'] === 'masuk') {
+                $masuk += (float) $r['amount'];
+            } else {
+                $keluar += (float) $r['amount'];
+            }
+        }
+
+        return [
+            'saldo_buku_akhir' => round($buku + $tertunda, 2),
+            'jurnal_saat_selesai' => round($tertunda, 2),
+            'belum_di_koran_masuk' => round($masuk, 2),
+            'belum_di_koran_keluar' => round($keluar, 2),
         ];
     }
 

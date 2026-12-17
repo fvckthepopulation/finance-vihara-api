@@ -34,6 +34,9 @@ class KmWebhookTest extends TestCase
 {
     use RefreshDatabase;
 
+    /** Payload selesai rekon untuk test yang tidak menguji saldo akhir. */
+    private const SELESAI = ['bank_closing_balance' => 0, 'konfirmasi_selisih' => true, 'notes' => 'uji'];
+
     private const TOKEN = 'test-km-webhook-token';
 
     protected function setUp(): void
@@ -207,8 +210,15 @@ class KmWebhookTest extends TestCase
         $this->assertSame(2, JournalEntry::count());
         $this->assertSame('menunggu_rekon', $settlement->fresh()->status);
 
+        // Saldo buku per akhir bulan sudah memproyeksikan uang masuk settlement
+        // yang baru dijurnal saat selesai, jadi saldo koran 740.000 cocok.
+        $this->getJson("/api/reconciliation/{$runId}")->assertOk()
+            ->assertJsonPath('posisi_saldo.jurnal_saat_selesai', 740000)
+            ->assertJsonPath('posisi_saldo.saldo_buku_akhir', 740000);
+
         // 5. Rekonsiliasi diselesaikan → jurnal komisi + uang masuk, donasi settled.
-        $this->postJson("/api/reconciliation/{$runId}/complete", [])->assertSuccessful();
+        $this->postJson("/api/reconciliation/{$runId}/complete", ['bank_closing_balance' => 740000])->assertSuccessful()
+            ->assertJsonPath('system_balance', '740000.00');
 
         $settlement->refresh();
         $this->assertSame('settled', $settlement->status);
@@ -269,7 +279,7 @@ class KmWebhookTest extends TestCase
             'line_id' => $lineId, 'matched_type' => 'km_settlement', 'matched_id' => $settlement->id,
         ])->assertSuccessful();
         $this->postJson("/api/reconciliation/{$runId}/unmatch", ['line_id' => $lineId])->assertSuccessful();
-        $this->postJson("/api/reconciliation/{$runId}/complete", [])->assertSuccessful();
+        $this->postJson("/api/reconciliation/{$runId}/complete", self::SELESAI)->assertSuccessful();
 
         $this->assertSame('menunggu_rekon', $settlement->fresh()->status);
         $this->assertSame('ditransfer', KmDonation::where('km_donation_id', 123)->value('status'));

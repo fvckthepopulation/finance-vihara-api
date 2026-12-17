@@ -58,6 +58,7 @@ class KmWebhookController extends Controller
             'donation.category' => ['required', 'string', Rule::in(self::ALLOWED_CATEGORIES)],
             'donation.name' => ['sometimes', 'nullable', 'string', 'max:255'],
             'donation.donor_name' => ['sometimes', 'nullable', 'string', 'max:255'],
+            'donation.donor_phone' => ['sometimes', 'nullable', 'string', 'max:30'],
             'donation.amount' => ['required', 'numeric', 'gt:0'],
             'donation.paid_at' => ['required', 'date'],
         ])['donation'];

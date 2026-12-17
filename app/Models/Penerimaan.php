@@ -9,7 +9,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 #[Fillable([
     'code', 'date', 'method', 'destination_account_code', 'category', 'name',
-    'entity_id', 'vihara_id', 'bank_account_id', 'source_payee_id', 'source_name', 'received_by',
+    'entity_id', 'vihara_id', 'bank_account_id', 'source_payee_id', 'source_name', 'source_phone', 'received_by',
     'credit_account_code',
     'reference', 'amount', 'description', 'attachment_path',
     'status', 'journal_entry_id',

@@ -732,4 +732,38 @@ class KmWebhookTest extends TestCase
         $this->patchJson("/api/viharas/{$vvg->id}", ['km_ulid' => ''])
             ->assertOk()->assertJson(['km_ulid' => null]);
     }
+
+    public function test_donor_phone_is_stored_and_shown_in_dana_umat(): void
+    {
+        $res = $this->postJson('/api/webhooks/km/donations/paid', $this->donationPayload([
+            'donor_phone' => '0812-3456-7890',
+        ]), $this->headers())->assertStatus(201);
+
+        $this->assertSame('0812-3456-7890', Penerimaan::findOrFail($res->json('penerimaan_id'))->source_phone);
+        $this->assertSame('0812-3456-7890', KmDonation::where('km_donation_id', 123)->value('donor_phone'));
+
+        // Payload lama tanpa donor_phone tetap diterima.
+        $this->postJson('/api/webhooks/km/donations/paid', $this->donationPayload([
+            'km_donation_id' => 124, 'ref' => 'KM-DON-26071502',
+        ]), $this->headers())->assertStatus(201);
+        $this->assertNull(KmDonation::where('km_donation_id', 124)->value('donor_phone'));
+
+        $this->postJson('/api/webhooks/km/donations/paid', $this->donationPayload([
+            'km_donation_id' => 125, 'ref' => 'KM-DON-26071503', 'donor_phone' => str_repeat('9', 31),
+        ]), $this->headers())->assertStatus(422);
+
+        $this->loginAdmin();
+        $rows = collect($this->getJson('/api/dana-umat?mode=ytd&year=2026')->assertOk()->json('categories'))
+            ->firstWhere('category', 'dana_bhikkhu')['rows'];
+        $this->assertSame(
+            ['0812-3456-7890', null],
+            collect($rows)->sortBy('id')->pluck('donor_phone')->values()->all(),
+        );
+
+        // Penerimaan manual: nomor bisa diisi/diubah lewat form.
+        $p = Penerimaan::findOrFail($res->json('penerimaan_id'));
+        $p->update(['status' => 'draft']);
+        $this->patchJson("/api/penerimaan/{$p->id}", ['source_phone' => '021-555-0101'])->assertOk();
+        $this->assertSame('021-555-0101', $p->fresh()->source_phone);
+    }
 }

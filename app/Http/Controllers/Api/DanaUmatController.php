@@ -95,7 +95,7 @@ class DanaUmatController extends Controller
                 ->orderByDesc('penerimaan.date')->orderByDesc('penerimaan.id')
                 ->limit(self::ROWS_CAP)
                 ->get([
-                    'penerimaan.id', 'penerimaan.date', 'penerimaan.name', 'penerimaan.source_name',
+                    'penerimaan.id', 'penerimaan.date', 'penerimaan.name', 'penerimaan.source_name', 'penerimaan.source_phone',
                     'penerimaan.received_by', 'penerimaan.method', 'penerimaan.description', 'penerimaan.amount',
                     'g.name as program_name', 'kd.name as program_session',
                 ])
@@ -104,6 +104,7 @@ class DanaUmatController extends Controller
                     'date' => $r->date->toDateString(),
                     'name' => $r->name,
                     'donor' => $r->source_name,
+                    'donor_phone' => $r->source_phone,
                     'received_by' => $r->received_by,
                     'method' => $r->method,
                     'source' => $r->method === 'auto_credit' ? 'km' : 'manual',

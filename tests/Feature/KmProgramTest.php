@@ -222,4 +222,46 @@ class KmProgramTest extends TestCase
             ->assertJsonPath('km_donation.program_group.name', 'Puja Bakti')
             ->assertJsonPath('km_donation.name', 'Donasi Puja Bakti 5 Desember 2026');
     }
+
+    public function test_program_summary_can_be_searched_and_filtered(): void
+    {
+        $a = $this->donasi('Puja Bakti Minggu 1', 'VVG', 'dana_operasional', 100000);
+        $b = $this->donasi('Puja Bakti Minggu 2', 'VVG', 'dana_operasional', 50000);
+        $this->donasi('Kupon Tipitaka', 'VVG', 'dana_bhikkhu', 20000);
+        $a->update(['donor_name' => 'Ibu Sari', 'donor_phone' => '0812-555-0001']);
+        $b->update(['status' => KmDonation::STATUS_DITRANSFER]);
+
+        $this->as('admin@vihara.test');
+        $q = fn (string $qs) => $this->getJson("/api/km-programs?year=2026&{$qs}")->assertOk()->json();
+
+        // Cari nama donatur / no. telepon / no. pesanan → hanya donasi yang cocok dihitung.
+        foreach (['cari=sari', 'cari=555-0001', 'cari=' . $a->ref] as $qs) {
+            $r = $q($qs);
+            $this->assertSame(1, $r['donation_count'], $qs);
+            $this->assertSame(['Puja Bakti'], array_column($r['data'], 'name'), $qs);
+        }
+        // Cari nama program → semua donasinya.
+        $this->assertSame(2, $q('cari=puja')['donation_count']);
+        // Karakter wildcard LIKE tidak dianggap wildcard.
+        $this->assertSame(0, $q('cari=%25')['donation_count']);
+
+        // Filter kategori.
+        $this->assertSame(['Kupon Tipitaka'], array_column($q('kategori=dana_bhikkhu')['data'], 'name'));
+
+        // Filter status; kartu by_status tetap menghitung semua status.
+        $r = $q('status=ditransfer');
+        $this->assertSame(1, $r['donation_count']);
+        $this->assertEquals(50000, $r['total']);
+        $this->assertSame(2, $r['by_status']['paid']['count']);
+        $this->assertSame(1, $r['by_status']['ditransfer']['count']);
+        $this->assertSame(0, $r['by_status']['settled']['count']);
+
+        // Rincian satu program ikut filter yang sama dan membawa no. telepon.
+        $pb = collect($q('')['data'])->firstWhere('name', 'Puja Bakti');
+        $rows = $this->getJson("/api/km-programs/{$pb['id']}/donations?year=2026&cari=sari")->assertOk()->json('data');
+        $this->assertCount(1, $rows);
+        $this->assertSame('0812-555-0001', $rows[0]['donor_phone']);
+
+        $this->getJson('/api/km-programs?year=2026&status=lunas')->assertStatus(422);
+    }
 }

@@ -29,6 +29,9 @@ class KmRekonFeedbackTest extends TestCase
 {
     use RefreshDatabase;
 
+    /** Payload selesai rekon untuk test yang tidak menguji saldo akhir. */
+    private const SELESAI = ['bank_closing_balance' => 0, 'konfirmasi_selisih' => true, 'notes' => 'uji'];
+
     private const WEBHOOK_TOKEN = 'test-km-webhook-token';
 
     private const KM_URL = 'https://km.test';
@@ -98,7 +101,7 @@ class KmRekonFeedbackTest extends TestCase
         Http::assertNothingSent();
         $this->assertSame(0, KmRekonOutbox::count());
 
-        $this->postJson("/api/reconciliation/{$runId}/complete", [])->assertSuccessful();
+        $this->postJson("/api/reconciliation/{$runId}/complete", self::SELESAI)->assertSuccessful();
 
         Http::assertSent(function (Request $r) {
             return $r->url() === self::KM_URL.'/api/v1/vihara-finance/donations/reconciled'
@@ -120,7 +123,7 @@ class KmRekonFeedbackTest extends TestCase
         Http::fake();
         [, $runId] = $this->settlementSiapRekon();
 
-        $this->postJson("/api/reconciliation/{$runId}/complete", [])->assertSuccessful();
+        $this->postJson("/api/reconciliation/{$runId}/complete", self::SELESAI)->assertSuccessful();
 
         Http::assertNothingSent();
         $this->assertSame('pending', KmRekonOutbox::firstOrFail()->status);
@@ -137,7 +140,7 @@ class KmRekonFeedbackTest extends TestCase
             ->push(['matched' => 2, 'unknown' => [], 'orders_completed' => 2]);
         [$settlement, $runId] = $this->settlementSiapRekon();
 
-        $this->postJson("/api/reconciliation/{$runId}/complete", [])->assertSuccessful();
+        $this->postJson("/api/reconciliation/{$runId}/complete", self::SELESAI)->assertSuccessful();
         $this->assertSame('settled', $settlement->fresh()->status);
 
         $row = KmRekonOutbox::firstOrFail();
@@ -155,7 +158,7 @@ class KmRekonFeedbackTest extends TestCase
         config(['services.km_api.recon_feedback_enabled' => false]);
         Http::fake();
         [$settlement, $runId] = $this->settlementSiapRekon();
-        $this->postJson("/api/reconciliation/{$runId}/complete", [])->assertSuccessful();
+        $this->postJson("/api/reconciliation/{$runId}/complete", self::SELESAI)->assertSuccessful();
 
         // Seolah settlement ini settled sebelum fitur ada: belum punya antrean.
         KmRekonOutbox::query()->delete();
@@ -188,7 +191,7 @@ class KmRekonFeedbackTest extends TestCase
         Http::fake();
         [, $runId] = $this->settlementSiapRekon();
 
-        $this->postJson("/api/reconciliation/{$runId}/complete", [])->assertSuccessful();
+        $this->postJson("/api/reconciliation/{$runId}/complete", self::SELESAI)->assertSuccessful();
 
         Http::assertNothingSent();
         $this->assertSame('pending', KmRekonOutbox::firstOrFail()->status);

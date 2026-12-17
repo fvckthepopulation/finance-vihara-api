@@ -65,21 +65,31 @@ class RekeningJurnal
      * termasuk saldo awal, setoran tunai). Dipakai Kas & Bank dan kartu
      * Rekonsiliasi Bank supaya angkanya selalu sama.
      *
+     * @param  string|null  $sampai  'Y-m-d' — saldo per akhir tanggal itu
+     *                               (null = semua transaksi)
      * @return array<int, float>
      */
-    public static function saldoPerRekening(): array
+    public static function saldoPerRekening(?string $sampai = null): array
     {
+        $per = fn (string $kolom) => fn ($q) => $q->when($sampai !== null, fn ($w) => $w->where($kolom, '<=', $sampai));
+
         $sumber = DB::table('penerimaan')->where('status', 'posted')->whereNotNull('bank_account_id')
+            ->tap($per('date'))
             ->selectRaw('bank_account_id, amount AS nilai')
             ->unionAll(DB::table('pembayaran')->where('status', 'posted')->whereNotNull('bank_account_id')
+                ->tap($per('date'))
                 ->selectRaw('bank_account_id, -amount AS nilai'))
             ->unionAll(DB::table('petty_cash_movements')->where('status', 'posted')
                 ->where('subtype', 'topup')->whereNotNull('source_bank_account_id')
+                ->tap($per('movement_date'))
                 ->selectRaw('source_bank_account_id AS bank_account_id, -amount AS nilai'))
-            // Hanya settlement yang transfernya sudah direkonsiliasi (berjurnal).
-            ->unionAll(DB::table('km_settlements')->where('status', 'settled')->whereNotNull('bank_account_id')
-                ->selectRaw('bank_account_id, net AS nilai'))
-            ->unionAll(self::dasar()->selectRaw('jl.bank_account_id, jl.debit - jl.credit AS nilai'));
+            // Hanya settlement yang transfernya sudah direkonsiliasi (berjurnal);
+            // tanggalnya = tanggal jurnal uang masuknya.
+            ->unionAll(DB::table('km_settlements as ks')->where('ks.status', 'settled')->whereNotNull('ks.bank_account_id')
+                ->leftJoin('journal_entries as kje', 'kje.id', '=', 'ks.journal_entry_id')
+                ->tap($per('kje.entry_date'))
+                ->selectRaw('ks.bank_account_id, ks.net AS nilai'))
+            ->unionAll(self::dasar()->tap($per('je.entry_date'))->selectRaw('jl.bank_account_id, jl.debit - jl.credit AS nilai'));
 
         return DB::query()->fromSub($sumber, 'm')
             ->groupBy('bank_account_id')

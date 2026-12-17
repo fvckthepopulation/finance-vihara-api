@@ -18,6 +18,16 @@ return [
         'key' => env('POSTMARK_API_KEY'),
     ],
 
+    // KM API (aplikasi KalyanaMitta) — kabar settlement sudah direkon
+    // (POST {url}/api/v1/vihara-finance/donations/reconciled). token = env
+    // VIHARA_FINANCE_INBOUND_TOKEN di KM API. Saklar default mati.
+    'km_api' => [
+        'url' => env('KM_API_URL', ''),
+        'token' => env('KM_API_TOKEN', ''),
+        'timeout' => (int) env('KM_API_TIMEOUT', 10),
+        'recon_feedback_enabled' => filter_var(env('KM_RECON_FEEDBACK_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+    ],
+
     // KM Finance (KalyanaMitta) — shared secret webhook M2M.
     'km' => [
         'webhook_token' => env('KM_WEBHOOK_TOKEN'),

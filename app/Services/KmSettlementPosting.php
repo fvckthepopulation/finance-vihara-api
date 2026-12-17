@@ -121,6 +121,9 @@ class KmSettlementPosting
                 'settled_at' => $line->date->copy()->startOfDay(),
                 'updated_at' => now(),
             ]);
+
+            // Kabari KM bahwa donasi ini sudah direkon (dikirim sesudah rekon selesai).
+            KmRekonNotifier::enqueue($settlement, $line->date->toDateString());
         });
     }
 

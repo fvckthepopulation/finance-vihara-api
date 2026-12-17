@@ -11,6 +11,7 @@ use App\Models\ReconciliationRun;
 use App\Models\Vihara;
 use App\Models\ViharaBankAccount;
 use App\Services\BankReconMatchingService;
+use App\Services\KmRekonNotifier;
 use App\Services\KmSettlementPosting;
 use App\Services\BankStatementImportService;
 use App\Services\PeriodLockService;
@@ -19,6 +20,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 
 /**
  * Rekonsiliasi — 3 area sesuai mockup:
@@ -727,6 +729,14 @@ class ReconciliationController extends Controller
             'completed_by' => $request->user()?->id,
             'completed_at' => now(),
         ]);
+
+        // Kabar "sudah direkon" ke KM. Gagal kirim tidak menggagalkan rekon:
+        // barisnya tetap pending dan dikirim ulang oleh km:kirim-kabar-rekon.
+        try {
+            KmRekonNotifier::kirimTertunda();
+        } catch (\Throwable $e) {
+            Log::warning('Kabar rekon ke KM gagal', ['error' => $e->getMessage()]);
+        }
 
         return response()->json($this->runArray($reconciliation->fresh()->load('bankAccount')));
     }

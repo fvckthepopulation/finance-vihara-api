@@ -62,6 +62,11 @@ class KmSettlement extends Model
         return $this->belongsTo(Pembayaran::class, 'komisi_pembayaran_id');
     }
 
+    public function bankStatementLine(): BelongsTo
+    {
+        return $this->belongsTo(BankStatementLine::class);
+    }
+
     public function donations(): HasMany
     {
         return $this->hasMany(KmDonation::class, 'settlement_id');

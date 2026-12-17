@@ -766,4 +766,29 @@ class KmWebhookTest extends TestCase
         $this->patchJson("/api/penerimaan/{$p->id}", ['source_phone' => '021-555-0101'])->assertOk();
         $this->assertSame('021-555-0101', $p->fresh()->source_phone);
     }
+
+    public function test_waktu_bayar_dan_settlement_tersimpan_pada_saat_yang_sama(): void
+    {
+        // Malam hari WIB: kalau zona waktunya terbuang saat disimpan, server
+        // database berzona UTC membacanya 7 jam lebih maju (sudah besok).
+        $this->postJson('/api/webhooks/km/donations/paid', $this->donationPayload([
+            'paid_at' => '2026-07-15T20:30:00+07:00',
+        ]), $this->headers())->assertStatus(201);
+        $res = $this->postJson('/api/webhooks/km/settlements', ['settlement' => [
+            'ref' => 'GRP-26071501',
+            'vihara_code' => 'VVG',
+            'gross' => 500000,
+            'komisi' => 5000,
+            'net' => 495000,
+            'settled_at' => '2026-07-15T21:00:00+07:00',
+            'km_donation_ids' => [123],
+        ]], $this->headers())->assertStatus(201);
+
+        $epoch = fn (string $tabel, string $kolom) => (int) DB::table($tabel)->selectRaw("EXTRACT(EPOCH FROM {$kolom}) AS e")->value('e');
+        $this->assertSame(strtotime('2026-07-15T20:30:00+07:00'), $epoch('km_donations', 'paid_at'));
+        $this->assertSame(strtotime('2026-07-15T21:00:00+07:00'), $epoch('km_settlements', 'settled_at'));
+
+        $settlement = KmSettlement::findOrFail($res->json('settlement_id'));
+        $this->assertSame('2026-07-15 21:00:00', $settlement->settled_at->setTimezone('Asia/Jakarta')->format('Y-m-d H:i:s'));
+    }
 }

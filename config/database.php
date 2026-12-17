@@ -97,6 +97,10 @@ return [
             'prefix_indexes' => true,
             'search_path' => 'public',
             'sslmode' => env('DB_SSLMODE', 'prefer'),
+            // Zona sesi = zona aplikasi. Eloquent menyimpan waktu tanpa
+            // offset, dan kolom timestamptz menafsirkannya dengan zona sesi;
+            // di server berzona UTC waktu WIB jadi maju 7 jam.
+            'timezone' => env('DB_TIMEZONE', env('APP_TIMEZONE', 'Asia/Jakarta')),
         ],
 
         'sqlsrv' => [

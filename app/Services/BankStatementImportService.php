@@ -20,15 +20,110 @@ use Illuminate\Http\UploadedFile;
  * "15,000.50"). Baris yang tanggalnya tak terbaca (mis. "Saldo Awal")
  * dilewati diam-diam.
  *
- * Output: [['date' => 'Y-m-d', 'description' => string,
- *           'masuk' => float, 'keluar' => float], ...]
+ * Output parse(): [['date' => 'Y-m-d', 'description' => string,
+ *           'masuk' => float, 'keluar' => float, 'saldo' => ?float], ...]
+ *
+ * baca() juga mengembalikan saldo dari file — kolom Saldo/Balance per baris
+ * dan/atau baris ringkasan "Saldo Awal" / "Saldo Akhir" di luar tabel — serta
+ * nomor rekening di kepala file (mis. "No. Rekening : 0611234567"). Saldo
+ * akhir rekonsiliasi diambil dari sini, tidak diketik (lihat saldoKoran()).
  */
 class BankStatementImportService
 {
-    /** @return array<int, array{date:string, description:string, masuk:float, keluar:float}> */
+    /** @return array<int, array{date:string, description:string, masuk:float, keluar:float, saldo:?float}> */
     public static function parse(UploadedFile $file): array
     {
+        return self::interpret(self::toRows($file))['items'];
+    }
+
+    /**
+     * @return array{items: array<int, array{date:string, description:string, masuk:float, keluar:float, saldo:?float}>,
+     *               saldo_awal: ?float, saldo_akhir: ?float, rekening: ?string}
+     */
+    public static function baca(UploadedFile $file): array
+    {
         return self::interpret(self::toRows($file));
+    }
+
+    /**
+     * Saldo rekening koran untuk satu periode, dari hasil baca().
+     *
+     * - akhir: saldo pada mutasi TERAKHIR yang tanggalnya ≤ akhir periode
+     *   (kolom saldo per baris). Tanpa kolom itu, baris "Saldo Akhir" dipakai
+     *   bila file tidak melewati akhir periode.
+     * - tanggal: tanggal saldo akhir itu (mutasi terakhir di file s/d akhir
+     *   periode).
+     * - awal: saldo sebelum mutasi pertama periode, bila bisa diturunkan.
+     * - peringatan: file tampak tidak lengkap (saldo tidak bersambung dengan
+     *   mutasinya).
+     *
+     * @param  array{items: array, saldo_awal: ?float, saldo_akhir: ?float}  $baca
+     * @return array{akhir: ?float, tanggal: ?string, awal: ?float, peringatan: ?string}
+     */
+    public static function saldoKoran(array $baca, string $start, string $end): array
+    {
+        $items = $baca['items'];
+        $hasil = ['akhir' => null, 'tanggal' => null, 'awal' => null, 'peringatan' => null];
+        if ($items === []) {
+            return $hasil;
+        }
+        $rp = fn (float $v) => 'Rp '.number_format($v, 0, ',', '.');
+
+        $sampaiAkhir = array_values(array_filter($items, fn ($i) => $i['date'] <= $end));
+        $denganSaldo = array_values(array_filter($sampaiAkhir, fn ($i) => $i['saldo'] !== null));
+        $tanggalTerakhir = $sampaiAkhir === [] ? null : max(array_column($sampaiAkhir, 'date'));
+
+        if ($denganSaldo !== []) {
+            $terakhir = $denganSaldo[count($denganSaldo) - 1];
+            $hasil['akhir'] = $terakhir['saldo'];
+            $hasil['tanggal'] = $terakhir['date'];
+        } elseif ($baca['saldo_akhir'] !== null && max(array_column($items, 'date')) <= $end) {
+            $hasil['akhir'] = $baca['saldo_akhir'];
+            $hasil['tanggal'] = $tanggalTerakhir;
+        }
+
+        // Saldo awal periode: dari mutasi pertama periode yang bersaldo, atau
+        // baris "Saldo Awal" bila file dimulai di dalam periode.
+        foreach ($items as $i) {
+            if ($i['date'] >= $start && $i['saldo'] !== null) {
+                $hasil['awal'] = round($i['saldo'] - $i['masuk'] + $i['keluar'], 2);
+                break;
+            }
+        }
+        if ($hasil['awal'] === null && $baca['saldo_awal'] !== null && min(array_column($items, 'date')) >= $start) {
+            $hasil['awal'] = $baca['saldo_awal'];
+        }
+
+        // Kelengkapan: saldo tiap baris = saldo sebelumnya + masuk − keluar,
+        // dan Saldo Awal + mutasi = Saldo Akhir.
+        $sebelum = $baca['saldo_awal'];
+        foreach ($items as $i) {
+            if ($i['saldo'] === null) {
+                $sebelum = null;
+                continue;
+            }
+            if ($sebelum !== null && abs($sebelum + $i['masuk'] - $i['keluar'] - $i['saldo']) >= 1) {
+                $hasil['peringatan'] = 'Saldo di rekening koran tidak bersambung pada mutasi '.$i['date']
+                    .' ('.$i['description'].'). File mungkin tidak lengkap atau ada baris yang terlewat.';
+                break;
+            }
+            $sebelum = $i['saldo'];
+        }
+        if ($hasil['peringatan'] === null && $baca['saldo_awal'] !== null && $baca['saldo_akhir'] !== null) {
+            $hitung = $baca['saldo_awal'] + array_sum(array_column($items, 'masuk')) - array_sum(array_column($items, 'keluar'));
+            if (abs($hitung - $baca['saldo_akhir']) >= 1) {
+                $hasil['peringatan'] = 'Saldo Awal + mutasi di file ('.$rp($hitung).') tidak sama dengan Saldo Akhir di file ('
+                    .$rp($baca['saldo_akhir']).'). File mungkin tidak lengkap.';
+            }
+        }
+
+        return $hasil;
+    }
+
+    /** Hanya digit — untuk membandingkan nomor rekening ("6280-3488-88" = "6280348888"). */
+    public static function digit(?string $nomor): string
+    {
+        return preg_replace('/\D/', '', (string) $nomor) ?? '';
     }
 
     /** File → matriks sel mentah. XLSX dikenali dari magic bytes "PK". */
@@ -79,21 +174,37 @@ class BankStatementImportService
     {
         $map = null;
         $items = [];
+        $saldoAwal = null;
+        $saldoAkhir = null;
+        $rekening = null;
 
         foreach ($rows as $cells) {
             if (! is_array($cells)) {
                 continue;
             }
             $cells = array_values($cells);
+            $teks = trim(implode(' ', array_map(fn ($c) => trim((string) $c), $cells)));
 
             if ($map === null) {
                 $map = self::detectHeader($cells);
+                if ($map === null && $rekening === null) {
+                    $rekening = self::nomorRekening($teks);
+                }
+                if ($map === null) {
+                    [$awal, $akhir] = self::barisSaldo($teks);
+                    $saldoAwal ??= $awal;
+                    $saldoAkhir ??= $akhir;
+                }
                 continue; // baris header (atau pra-header) bukan data
             }
 
             $date = self::parseDate($cells[$map['date']] ?? null);
             if ($date === null) {
-                continue; // "Saldo Awal", footer, dsb.
+                // "Saldo Awal" / "Saldo Akhir" (ringkasan BCA), footer, dsb.
+                [$awal, $akhir] = self::barisSaldo($teks);
+                $saldoAwal ??= $awal;
+                $saldoAkhir ??= $akhir;
+                continue;
             }
             $description = trim((string) ($cells[$map['desc']] ?? '')) ?: '-';
 
@@ -121,10 +232,59 @@ class BankStatementImportService
                 }
             }
 
-            $items[] = compact('date', 'description', 'masuk', 'keluar');
+            $saldo = null;
+            if (isset($map['saldo'])) {
+                $mentah = trim((string) ($cells[$map['saldo']] ?? ''));
+                $saldo = $mentah === '' ? null : self::parseNumber($mentah);
+            }
+
+            $items[] = compact('date', 'description', 'masuk', 'keluar', 'saldo');
         }
 
-        return $items;
+        // Sebagian bank mengekspor mutasi terbaru lebih dulu. Urutkan menjadi
+        // kronologis (urutan dalam tanggal yang sama ikut dibalik) supaya
+        // "mutasi terakhir" dan kesinambungan saldo terbaca benar.
+        if (count($items) > 1 && $items[0]['date'] > $items[count($items) - 1]['date']) {
+            $items = array_reverse($items);
+        }
+
+        return ['items' => $items, 'saldo_awal' => $saldoAwal, 'saldo_akhir' => $saldoAkhir, 'rekening' => $rekening];
+    }
+
+    /** "No. Rekening : 0611234567" / "Account No: 1570-0122-5555-4" → digit nomor rekening. */
+    private static function nomorRekening(string $teks): ?string
+    {
+        if (preg_match('/(no\.?\s*rek(ening)?|nomor\s*rekening|account\s*(no\.?|number)|no\.?\s*account)\s*[:=\-]?\s*([0-9][0-9\-\s\.]{5,})/i', $teks, $m)) {
+            $digit = self::digit($m[4]);
+
+            return strlen($digit) >= 6 ? $digit : null;
+        }
+
+        return null;
+    }
+
+    /**
+     * Baris ringkasan saldo di luar tabel: "Saldo Awal : 1.000.000,00",
+     * "Saldo Akhir,,: ,1,351,500.00", "Opening Balance 1000000".
+     *
+     * @return array{0: ?float, 1: ?float} [saldo awal, saldo akhir]
+     */
+    private static function barisSaldo(string $teks): array
+    {
+        $lower = strtolower($teks);
+        $jenis = match (true) {
+            (bool) preg_match('/^\W*(saldo\s*awal|opening\s*balance|beginning\s*balance)/', $lower) => 0,
+            (bool) preg_match('/^\W*(saldo\s*akhir|closing\s*balance|ending\s*balance)/', $lower) => 1,
+            default => null,
+        };
+        if ($jenis === null || ! preg_match_all('/-?\(?[0-9][0-9.,]*\)?/', $teks, $m)) {
+            return [null, null];
+        }
+        $nilai = self::parseNumber(end($m[0]));
+        $hasil = [null, null];
+        $hasil[$jenis] = $nilai;
+
+        return $hasil;
     }
 
     /**
@@ -147,6 +307,8 @@ class BankStatementImportService
         };
 
         $dateCol = $find('/^(tanggal|tgl)\b|^(posting\s*)?date\b|^value\s*date\b/');
+        $saldoCol = $find('/^(saldo|balance|running\s*balance)\b/');
+        $saldo = $saldoCol !== null ? ['saldo' => $saldoCol] : [];
         $descCol = $find('/keterangan|deskripsi|description|uraian|remark/');
         if ($dateCol === null || $descCol === null) {
             return null;
@@ -159,7 +321,8 @@ class BankStatementImportService
         $crdbCol = $find('/^(cr\s*[\/\-]?\s*db|db\s*[\/\-]?\s*cr|crdb|dbcr|d\/k|k\/d)$/');
         $amountCol = $find('/mutasi|amount|jumlah|nominal/');
         if ($crdbCol !== null && $amountCol !== null) {
-            return ['style' => 'crdb', 'date' => $dateCol, 'desc' => $descCol, 'amount' => $amountCol, 'crdb' => $crdbCol];
+            return ['style' => 'crdb', 'date' => $dateCol, 'desc' => $descCol, 'amount' => $amountCol, 'crdb' => $crdbCol]
+                + $saldo;
         }
 
         // Kolom debet/kredit terpisah (Mandiri / generic).
@@ -170,7 +333,8 @@ class BankStatementImportService
                 ? 'bank_id'
                 : 'generic';
 
-            return ['style' => $style, 'date' => $dateCol, 'desc' => $descCol, 'debit' => $debitCol, 'credit' => $creditCol];
+            return ['style' => $style, 'date' => $dateCol, 'desc' => $descCol, 'debit' => $debitCol, 'credit' => $creditCol]
+                + $saldo;
         }
 
         return null;

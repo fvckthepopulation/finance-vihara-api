@@ -303,7 +303,8 @@ class ReconciliationController extends Controller
         ]);
 
         try {
-            $items = BankStatementImportService::parse($request->file('file'));
+            $baca = BankStatementImportService::baca($request->file('file'));
+            $items = $baca['items'];
         } catch (\Throwable $e) {
             return response()->json([
                 'message' => 'File tidak bisa dibaca. Gunakan CSV/XLSX rekening koran (BCA/Mandiri) atau format generic date,description,debit,credit.',
@@ -312,6 +313,17 @@ class ReconciliationController extends Controller
         if ($items === []) {
             return response()->json([
                 'message' => 'Tidak ada baris mutasi yang dikenali dalam file. Pastikan ada baris header (Tanggal/Keterangan/...).',
+            ], 422);
+        }
+
+        // Nomor rekening di kepala file (bila ada) harus rekening run ini —
+        // salah file berarti salah saldo dan salah pasangan.
+        $rekening = $reconciliation->bankAccount;
+        $nomorRun = BankStatementImportService::digit($rekening?->account_number);
+        if ($baca['rekening'] !== null && $nomorRun !== '' && $baca['rekening'] !== $nomorRun) {
+            return response()->json([
+                'message' => "File ini rekening koran nomor {$baca['rekening']}, bukan rekening "
+                    .($rekening?->label() ?? $nomorRun).' yang sedang direkonsiliasi.',
             ], 422);
         }
 
@@ -357,10 +369,38 @@ class ReconciliationController extends Controller
             }
         });
 
+        // Saldo akhir rekening koran diambil dari file (tidak diketik). File
+        // yang lebih baru / lebih lengkap menggantikan saldo sebelumnya.
+        $saldo = BankStatementImportService::saldoKoran(
+            $baca,
+            $reconciliation->period_start->toDateString(),
+            $reconciliation->period_end->toDateString(),
+        );
+        $peringatan = $saldo['peringatan'];
+        $tersimpan = $reconciliation->bank_balance_date?->toDateString();
+        if ($saldo['akhir'] !== null && ($tersimpan === null || $saldo['tanggal'] >= $tersimpan)) {
+            $reconciliation->update([
+                'bank_closing_balance' => $saldo['akhir'],
+                'bank_balance_date' => $saldo['tanggal'],
+                'bank_balance_file' => mb_substr((string) $request->file('file')->getClientOriginalName(), 0, 255),
+            ] + ($saldo['awal'] !== null ? ['bank_opening_balance' => $saldo['awal']] : []));
+        } elseif ($saldo['akhir'] === null && $tersimpan === null) {
+            $peringatan ??= 'File ini tidak memuat saldo (kolom Saldo atau baris Saldo Akhir). '
+                .'Saldo akhir rekening koran diperlukan untuk menyelesaikan rekonsiliasi — unggah file yang memuat saldo.';
+        }
+
+        $run = $reconciliation->fresh();
+
         return response()->json([
             'imported' => $imported,
             'skipped_duplicates' => $skippedDuplicates,
             'skipped_out_of_period' => $skippedOutOfPeriod,
+            'saldo_koran' => [
+                'saldo_akhir' => $run->bank_closing_balance,
+                'tanggal' => $run->bank_balance_date?->toDateString(),
+                'file' => $run->bank_balance_file,
+            ],
+            'peringatan' => $peringatan,
         ]);
     }
 
@@ -815,19 +855,24 @@ class ReconciliationController extends Controller
         $this->assertInProgress($reconciliation);
 
         $data = $request->validate([
-            'bank_closing_balance' => ['required', 'numeric'],
             'konfirmasi_selisih' => ['nullable', 'boolean'],
             'notes' => ['nullable', 'string', 'max:1000'],
-        ], [
-            'bank_closing_balance.required' => 'Isi saldo akhir sesuai rekening koran bank.',
         ]);
+
+        // Saldo akhir rekening koran berasal dari file yang diunggah, bukan
+        // ketikan — tanpa itu rekonsiliasi tidak bisa diselesaikan.
+        if ($reconciliation->bank_closing_balance === null) {
+            $pesan = 'Saldo akhir rekening koran belum ada. Unggah file rekening koran yang memuat saldo (kolom Saldo atau baris Saldo Akhir).';
+
+            return response()->json(['message' => $pesan, 'errors' => ['bank_closing_balance' => [$pesan]]], 422);
+        }
 
         // Kontrol akhir: saldo koran (disesuaikan dengan transaksi aplikasi
         // yang belum muncul di bank) harus sama dengan saldo buku rekening per
         // akhir periode. Dihitung SEBELUM jurnal dibuat — jurnal yang lahir
         // saat selesai sudah ikut diproyeksikan.
         $posisi = $this->posisiSaldo($reconciliation, BankReconMatchingService::systemRows($reconciliation));
-        $koran = (float) $data['bank_closing_balance'];
+        $koran = (float) $reconciliation->bank_closing_balance;
         $koranDisesuaikan = $koran + $posisi['belum_di_koran_masuk'] - $posisi['belum_di_koran_keluar'];
         $selisih = round($koranDisesuaikan - $posisi['saldo_buku_akhir'], 2);
         $catatan = trim((string) ($data['notes'] ?? ''));
@@ -1074,6 +1119,9 @@ class ReconciliationController extends Controller
             'status' => $run->status,
             'bank_opening_balance' => $run->bank_opening_balance,
             'bank_closing_balance' => $run->bank_closing_balance,
+            // Sumber saldo akhir koran: tanggal mutasi terakhir & nama file.
+            'bank_balance_date' => $run->bank_balance_date?->toDateString(),
+            'bank_balance_file' => $run->bank_balance_file,
             'system_balance' => $run->system_balance,
             'adjusted_balance' => $run->adjusted_balance,
             'notes' => $run->notes,

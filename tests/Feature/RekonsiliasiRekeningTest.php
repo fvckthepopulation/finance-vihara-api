@@ -28,13 +28,32 @@ class RekonsiliasiRekeningTest extends TestCase
     use RefreshDatabase;
 
     /** Payload selesai rekon untuk test yang tidak menguji saldo akhir. */
-    private const SELESAI = ['bank_closing_balance' => 0, 'konfirmasi_selisih' => true, 'notes' => 'uji'];
+    private const SELESAI = ['konfirmasi_selisih' => true, 'notes' => 'uji'];
 
     private Vihara $vvg;
 
     private ViharaBankAccount $mandiri; // 1120, boleh dipakai semua vihara yayasan
 
     private ViharaBankAccount $bca;     // 1130, khusus VVG
+
+    /** Saldo akhir rekening koran seperti hasil unggah file (tes tanpa file). */
+    private function saldoKoran(int|string $runId, float $saldo): void
+    {
+        DB::table('reconciliation_runs')->where('id', $runId)->update([
+            'bank_closing_balance' => $saldo,
+            'bank_balance_date' => DB::raw('period_end'),
+            'bank_balance_file' => 'uji.csv',
+        ]);
+    }
+
+    private function selesaikan(int|string $runId): \Illuminate\Testing\TestResponse
+    {
+        if (DB::table('reconciliation_runs')->where('id', $runId)->value('bank_closing_balance') === null) {
+            $this->saldoKoran($runId, 0);
+        }
+
+        return $this->postJson("/api/reconciliation/{$runId}/complete", self::SELESAI);
+    }
 
     protected function setUp(): void
     {
@@ -178,7 +197,7 @@ class RekonsiliasiRekeningTest extends TestCase
         $this->assertNull(collect($this->barisSistem($runJuli))->firstWhere('type', 'jurnal_baris'));
 
         // Saldo sistem = saldo buku rekening per 31 Agustus (bukan mutasi Agustus).
-        $this->postJson("/api/reconciliation/{$runAgustus}/complete", self::SELESAI)->assertOk()
+        $this->selesaikan($runAgustus)->assertOk()
             ->assertJsonPath('system_balance', '-200000.00');
     }
 
@@ -219,7 +238,7 @@ class RekonsiliasiRekeningTest extends TestCase
         $this->assertSame([], $detail->json('preview.only_koran'));
         $this->assertSame('6500.00', $detail->json('totals.sistem_keluar'));
 
-        $this->postJson("/api/reconciliation/{$run}/complete", self::SELESAI)->assertOk()
+        $this->selesaikan($run)->assertOk()
             ->assertJsonPath('system_balance', '-6500.00');
 
         $je = DB::table('journal_entries')->where('reference_type', 'penyesuaian_rekon')->first();
@@ -264,7 +283,7 @@ class RekonsiliasiRekeningTest extends TestCase
         $this->assertNull($line->penyesuaian_account_code);
         $this->assertNull($line->penyesuaian_vihara_id);
 
-        $this->postJson("/api/reconciliation/{$run}/complete", self::SELESAI)->assertOk();
+        $this->selesaikan($run)->assertOk();
         $this->assertSame(0, DB::table('journal_entries')->where('reference_type', 'penyesuaian_rekon')->count());
     }
 
@@ -304,19 +323,23 @@ class RekonsiliasiRekeningTest extends TestCase
             ->assertJsonPath('posisi_saldo.belum_di_koran_masuk', 0)
             ->assertJsonPath('posisi_saldo.belum_di_koran_keluar', 200000);
 
-        $this->postJson("/api/reconciliation/{$run}/complete", [])
+        // Belum ada saldo dari file rekening koran → tidak bisa selesai;
+        // saldo ketikan diabaikan.
+        $this->postJson("/api/reconciliation/{$run}/complete", ['bank_closing_balance' => 793500])
             ->assertStatus(422)->assertJsonValidationErrors('bank_closing_balance');
         // Koran 900.000 − 200.000 = 700.000 ≠ 793.500.
-        $this->postJson("/api/reconciliation/{$run}/complete", ['bank_closing_balance' => 900000])
+        $this->saldoKoran($run, 900000);
+        $this->postJson("/api/reconciliation/{$run}/complete", [])
             ->assertStatus(422)->assertJsonPath('selisih', -93500)
             ->assertJsonValidationErrors('bank_closing_balance');
-        $this->postJson("/api/reconciliation/{$run}/complete", ['bank_closing_balance' => 900000, 'konfirmasi_selisih' => true])
+        $this->postJson("/api/reconciliation/{$run}/complete", ['konfirmasi_selisih' => true])
             ->assertStatus(422);
         $this->assertSame(0, DB::table('journal_entries')->where('reference_type', 'penyesuaian_rekon')->count());
         $this->assertSame('in_progress', DB::table('reconciliation_runs')->where('id', $run)->value('status'));
 
         // Saldo koran 993.500 − 200.000 belum di bank = 793.500 → cocok.
-        $this->postJson("/api/reconciliation/{$run}/complete", ['bank_closing_balance' => 993500])->assertOk()
+        $this->saldoKoran($run, 993500);
+        $this->postJson("/api/reconciliation/{$run}/complete", [])->assertOk()
             ->assertJsonPath('status', 'completed')
             ->assertJsonPath('bank_closing_balance', '993500.00')
             ->assertJsonPath('adjusted_balance', '793500.00')
@@ -327,13 +350,12 @@ class RekonsiliasiRekeningTest extends TestCase
     public function test_selisih_saldo_boleh_diselesaikan_dengan_konfirmasi_dan_catatan(): void
     {
         $run = $this->buatRun($this->mandiri, '2026-07');
-        $this->postJson("/api/reconciliation/{$run}/complete", [
-            'bank_closing_balance' => 0,
-        ])->assertOk()->assertJsonPath('system_balance', '0.00');
+        $this->saldoKoran($run, 0);
+        $this->postJson("/api/reconciliation/{$run}/complete", [])->assertOk()->assertJsonPath('system_balance', '0.00');
 
         $run = $this->buatRun($this->bca, '2026-07');
+        $this->saldoKoran($run, 50000);
         $this->postJson("/api/reconciliation/{$run}/complete", [
-            'bank_closing_balance' => 50000,
             'konfirmasi_selisih' => true,
             'notes' => 'Bunga bank belum dijurnal, menunggu bukti.',
         ])->assertOk()
@@ -383,7 +405,8 @@ class RekonsiliasiRekeningTest extends TestCase
             'account_code' => '6200',
         ])->assertOk();
 
-        $this->postJson("/api/reconciliation/{$run}/complete", ['bank_closing_balance' => -6500])->assertOk();
+        $this->saldoKoran($run, -6500);
+        $this->postJson("/api/reconciliation/{$run}/complete", [])->assertOk();
         $this->assertNotNull(DB::table('bank_statement_lines')->where('id', $lineId)->value('approved_at'));
         $this->assertSame(1, DB::table('journal_entries')->where('reference_type', 'penyesuaian_rekon')->count());
         // Run selesai → tidak bisa dibatalkan lagi.

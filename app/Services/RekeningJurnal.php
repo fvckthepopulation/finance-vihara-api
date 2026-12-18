@@ -54,6 +54,9 @@ class RekeningJurnal
         return DB::table('journal_lines as jl')
             ->join('journal_entries as je', 'je.id', '=', 'jl.journal_entry_id')
             ->where('je.status', 'posted')
+            // Jurnal yang sudah dibalik (batal approve rekonsiliasi) tidak
+            // dihitung; pembaliknya pun tidak (reference_type *_void).
+            ->whereNull('je.voided_at')
             ->whereNotNull('jl.bank_account_id')
             ->whereIn('je.reference_type', $sumber ?? self::SUMBER);
     }

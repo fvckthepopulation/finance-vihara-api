@@ -16,6 +16,7 @@ use App\Services\KmSettlementPosting;
 use App\Services\BankStatementImportService;
 use App\Services\PeriodLockService;
 use App\Services\RekeningJurnal;
+use App\Services\RekonPosting;
 use App\Services\ViharaScopeService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -30,7 +31,7 @@ use Illuminate\Support\Facades\Log;
  * 2. Piutang KalyanaMitta 1160 (read-only; per-donasi dari
  *    km_donations / km_settlements — webhook KM Finance, lihat
  *    KmWebhookController). Settlement KM baru settled saat transfernya
- *    dicocokkan di rekonsiliasi bank (area 1) dan run-nya diselesaikan.
+ *    dicocokkan di rekonsiliasi bank (area 1) dan pasangannya di-approve.
  * 3. Suspense 2310 (daftar donasi belum teridentifikasi; reklasifikasi ada
  *    di PenerimaanController::reklasifikasi).
  */
@@ -302,7 +303,8 @@ class ReconciliationController extends Controller
         ]);
 
         try {
-            $items = BankStatementImportService::parse($request->file('file'));
+            $baca = BankStatementImportService::baca($request->file('file'));
+            $items = $baca['items'];
         } catch (\Throwable $e) {
             return response()->json([
                 'message' => 'File tidak bisa dibaca. Gunakan CSV/XLSX rekening koran (BCA/Mandiri) atau format generic date,description,debit,credit.',
@@ -311,6 +313,17 @@ class ReconciliationController extends Controller
         if ($items === []) {
             return response()->json([
                 'message' => 'Tidak ada baris mutasi yang dikenali dalam file. Pastikan ada baris header (Tanggal/Keterangan/...).',
+            ], 422);
+        }
+
+        // Nomor rekening di kepala file (bila ada) harus rekening run ini —
+        // salah file berarti salah saldo dan salah pasangan.
+        $rekening = $reconciliation->bankAccount;
+        $nomorRun = BankStatementImportService::digit($rekening?->account_number);
+        if ($baca['rekening'] !== null && $nomorRun !== '' && $baca['rekening'] !== $nomorRun) {
+            return response()->json([
+                'message' => "File ini rekening koran nomor {$baca['rekening']}, bukan rekening "
+                    .($rekening?->label() ?? $nomorRun).' yang sedang direkonsiliasi.',
             ], 422);
         }
 
@@ -356,10 +369,38 @@ class ReconciliationController extends Controller
             }
         });
 
+        // Saldo akhir rekening koran diambil dari file (tidak diketik). File
+        // yang lebih baru / lebih lengkap menggantikan saldo sebelumnya.
+        $saldo = BankStatementImportService::saldoKoran(
+            $baca,
+            $reconciliation->period_start->toDateString(),
+            $reconciliation->period_end->toDateString(),
+        );
+        $peringatan = $saldo['peringatan'];
+        $tersimpan = $reconciliation->bank_balance_date?->toDateString();
+        if ($saldo['akhir'] !== null && ($tersimpan === null || $saldo['tanggal'] >= $tersimpan)) {
+            $reconciliation->update([
+                'bank_closing_balance' => $saldo['akhir'],
+                'bank_balance_date' => $saldo['tanggal'],
+                'bank_balance_file' => mb_substr((string) $request->file('file')->getClientOriginalName(), 0, 255),
+            ] + ($saldo['awal'] !== null ? ['bank_opening_balance' => $saldo['awal']] : []));
+        } elseif ($saldo['akhir'] === null && $tersimpan === null) {
+            $peringatan ??= 'File ini tidak memuat saldo (kolom Saldo atau baris Saldo Akhir). '
+                .'Saldo akhir rekening koran diperlukan untuk menyelesaikan rekonsiliasi — unggah file yang memuat saldo.';
+        }
+
+        $run = $reconciliation->fresh();
+
         return response()->json([
             'imported' => $imported,
             'skipped_duplicates' => $skippedDuplicates,
             'skipped_out_of_period' => $skippedOutOfPeriod,
+            'saldo_koran' => [
+                'saldo_akhir' => $run->bank_closing_balance,
+                'tanggal' => $run->bank_balance_date?->toDateString(),
+                'file' => $run->bank_balance_file,
+            ],
+            'peringatan' => $peringatan,
         ]);
     }
 
@@ -379,41 +420,150 @@ class ReconciliationController extends Controller
         if ($line->matched_type !== null) {
             return response()->json(['message' => 'Baris koran ini sudah matched.'], 422);
         }
+        $this->pasangkan($reconciliation, $line, $data['matched_type'], (int) $data['matched_id']);
 
-        $row = BankReconMatchingService::findSystemRow($reconciliation, $data['matched_type'], $data['matched_id']);
+        return response()->json(['message' => 'matched', 'line' => BankReconMatchingService::lineArray($line->fresh())]);
+    }
+
+    /**
+     * Validasi lalu simpan pasangan baris koran ↔ dokumen sistem. Gagal → 422
+     * (abort), supaya bisa dipakai di dalam transaksi approve.
+     */
+    private function pasangkan(ReconciliationRun $reconciliation, BankStatementLine $line, string $type, int $id): void
+    {
+        $row = BankReconMatchingService::findSystemRow($reconciliation, $type, $id);
         if ($row === null) {
-            return response()->json([
+            abort(response()->json([
                 'message' => 'Dokumen sistem tidak ditemukan di rekening/periode run ini (harus posted, lewat rekening yang sama, dalam periode).',
-            ], 422);
+            ], 422));
         }
         if ($row['matched']) {
-            return response()->json(['message' => 'Dokumen sistem tersebut sudah matched ke baris koran lain.'], 422);
+            abort(response()->json(['message' => 'Dokumen sistem tersebut sudah matched ke baris koran lain.'], 422));
         }
 
         $lineDirection = $line->debit > 0 ? 'masuk' : 'keluar';
         if ($lineDirection !== $row['direction']) {
-            return response()->json([
+            abort(response()->json([
                 'message' => 'Arah dana tidak sesuai (uang masuk hanya bisa di-match ke penerimaan, uang keluar ke pengeluaran).',
-            ], 422);
+            ], 422));
         }
 
         // Settlement KM dijurnal sebesar net-nya, jadi transfer di rekening
         // koran harus persis sama — selisih berarti transfer lain / salah group.
-        if ($data['matched_type'] === BankStatementLine::TIPE_KM_SETTLEMENT
+        if ($type === BankStatementLine::TIPE_KM_SETTLEMENT
             && abs((float) $line->debit - (float) $row['amount']) > 1.0) {
-            return response()->json([
+            abort(response()->json([
                 'message' => 'Nominal transfer di rekening koran tidak sama dengan net settlement KM ('
                     . number_format((float) $row['amount'], 0, ',', '.') . ').',
-            ], 422);
+            ], 422));
         }
 
         $line->update([
-            'matched_type' => $data['matched_type'],
-            'matched_id' => $data['matched_id'],
+            'matched_type' => $type,
+            'matched_id' => $id,
             'status' => 'matched',
         ]);
+    }
 
-        return response()->json(['message' => 'matched', 'line' => BankReconMatchingService::lineArray($line->fresh())]);
+    /**
+     * POST /reconciliation/{id}/approve — konfirmasi pasangan terpilih.
+     * Tiap item: baris koran yang sudah berpasangan ({line_id}) atau saran
+     * yang belum disimpan ({line_id, matched_type, matched_id}). Jurnal yang
+     * lahir dari rekonsiliasi diposting saat itu juga (RekonPosting).
+     * Satu gagal → semuanya batal.
+     */
+    public function approve(Request $request, ReconciliationRun $reconciliation): JsonResponse
+    {
+        ViharaScopeService::guardRecord($request, $reconciliation->vihara_id);
+        $this->assertInProgress($reconciliation);
+
+        $data = $request->validate([
+            'pairs' => ['required', 'array', 'min:1', 'max:500'],
+            'pairs.*.line_id' => ['required', 'integer'],
+            'pairs.*.matched_type' => ['nullable', 'in:' . implode(',', BankStatementLine::MATCHED_TYPES)],
+            'pairs.*.matched_id' => ['nullable', 'integer', 'required_with:pairs.*.matched_type'],
+        ], [
+            'pairs.required' => 'Pilih minimal satu pasangan.',
+        ]);
+
+        $n = 0;
+        DB::transaction(function () use ($reconciliation, $request, $data, &$n) {
+            foreach ($data['pairs'] as $pair) {
+                $line = $reconciliation->bankLines()->lockForUpdate()->findOrFail($pair['line_id']);
+                if ($line->approved_at !== null) {
+                    continue;
+                }
+                if ($line->matched_type === null) {
+                    if (empty($pair['matched_type'])) {
+                        abort(response()->json(['message' => 'Baris koran ini belum punya pasangan.'], 422));
+                    }
+                    $this->pasangkan($reconciliation, $line, $pair['matched_type'], (int) $pair['matched_id']);
+                } elseif (! empty($pair['matched_type'])
+                    && ($line->matched_type !== $pair['matched_type'] || (int) $line->matched_id !== (int) $pair['matched_id'])) {
+                    abort(response()->json(['message' => 'Pasangan baris koran ini sudah berubah. Muat ulang halaman.'], 409));
+                }
+                RekonPosting::approve($reconciliation, $line->fresh(), $request->user());
+                $n++;
+            }
+        });
+
+        $this->kirimKabarKm();
+
+        return response()->json(['approved' => $n]);
+    }
+
+    /**
+     * POST /reconciliation/{id}/batal-approve — batalkan approve satu
+     * pasangan: jurnal yang lahir dari rekonsiliasi dibalik, status di tempat
+     * lain dikembalikan (settlement & donasi KM, kabar ke KM). Pasangannya
+     * kembali "tersimpan".
+     */
+    public function batalApprove(Request $request, ReconciliationRun $reconciliation): JsonResponse
+    {
+        ViharaScopeService::guardRecord($request, $reconciliation->vihara_id);
+        $this->assertInProgress($reconciliation);
+
+        $data = $request->validate([
+            'line_id' => ['required', 'integer'],
+            'alasan' => ['required', 'string', 'min:3', 'max:255'],
+        ], [
+            'alasan.required' => 'Alasan pembatalan wajib diisi.',
+            'alasan.min' => 'Alasan pembatalan terlalu singkat.',
+        ]);
+
+        $line = $reconciliation->bankLines()->findOrFail($data['line_id']);
+        RekonPosting::batalkan($reconciliation, $line, $request->user(), trim($data['alasan']));
+
+        $this->kirimKabarKm();
+
+        return response()->json(['message' => 'dibatalkan', 'line' => BankReconMatchingService::lineArray($line->fresh())]);
+    }
+
+    /** POST /reconciliation/{id}/tolak-saran — lepas saran otomatis supaya tidak disarankan lagi. */
+    public function tolakSaran(Request $request, ReconciliationRun $reconciliation): JsonResponse
+    {
+        ViharaScopeService::guardRecord($request, $reconciliation->vihara_id);
+        $this->assertInProgress($reconciliation);
+
+        $data = $request->validate([
+            'line_id' => ['required', 'integer'],
+            'matched_type' => ['required', 'in:' . implode(',', BankStatementLine::MATCHED_TYPES)],
+            'matched_id' => ['required', 'integer'],
+        ]);
+        $line = $reconciliation->bankLines()->findOrFail($data['line_id']);
+        BankReconMatchingService::tolak($line, $data['matched_type'], (int) $data['matched_id'], $request->user()?->id);
+
+        return response()->json(['message' => 'ditolak']);
+    }
+
+    /** Kabar rekon ke KM. Gagal kirim tidak menggagalkan apa pun — dikirim ulang terjadwal. */
+    private function kirimKabarKm(): void
+    {
+        try {
+            KmRekonNotifier::kirimTertunda();
+        } catch (\Throwable $e) {
+            Log::warning('Kabar rekon ke KM gagal', ['error' => $e->getMessage()]);
+        }
     }
 
     public function unmatch(Request $request, ReconciliationRun $reconciliation): JsonResponse
@@ -423,6 +573,12 @@ class ReconciliationController extends Controller
 
         $data = $request->validate(['line_id' => ['required', 'integer']]);
         $line = $reconciliation->bankLines()->findOrFail($data['line_id']);
+        $this->assertBelumApprove($line);
+
+        // Pasangan dokumen yang dilepas tidak disarankan lagi.
+        if (in_array($line->matched_type, BankStatementLine::MATCHED_TYPES, true) && $line->matched_id !== null) {
+            BankReconMatchingService::tolak($line, $line->matched_type, (int) $line->matched_id, $request->user()?->id);
+        }
 
         // Penanda setoran tunai / penyesuaian ikut dilepas; jurnalnya belum
         // ada selama run masih berjalan.
@@ -443,9 +599,9 @@ class ReconciliationController extends Controller
     /**
      * Tandai satu baris rekening koran sebagai SETORAN KAS TUNAI (FV-52).
      *
-     * Belum membuat jurnal apa pun: selama rekonsiliasi belum diselesaikan,
+     * Belum membuat jurnal apa pun: selama belum di-approve,
      * penandaan masih bisa diubah atau dibatalkan tanpa meninggalkan jejak di
-     * buku besar (poin 4). Jurnalnya dibuat di complete().
+     * buku besar (poin 4). Jurnalnya dibuat saat di-approve (RekonPosting).
      */
     public function tandaiSetoranTunai(
         Request $request,
@@ -504,7 +660,7 @@ class ReconciliationController extends Controller
         return response()->json($line->fresh());
     }
 
-    /** Batalkan penandaan setoran kas tunai (selama belum diselesaikan). */
+    /** Batalkan penandaan setoran kas tunai (selama belum di-approve). */
     public function batalkanSetoranTunai(
         Request $request,
         ReconciliationRun $reconciliation,
@@ -517,6 +673,7 @@ class ReconciliationController extends Controller
         if ($line->matched_type !== BankStatementLine::TIPE_SETORAN_TUNAI) {
             return response()->json(['message' => 'Baris ini bukan setoran kas tunai.'], 422);
         }
+        $this->assertBelumApprove($line);
 
         $line->update([
             'matched_type' => null,
@@ -530,7 +687,7 @@ class ReconciliationController extends Controller
     /**
      * Tandai baris koran yang tidak punya dokumen di aplikasi (biaya admin,
      * bunga, tarik tunai) dengan akun lawannya. Jurnalnya dibuat saat
-     * rekonsiliasi diselesaikan (lihat bukukanPenyesuaian): uang masuk
+     * pasangannya di-approve (lihat RekonPosting): uang masuk
      * Dr rekening / Kr akun lawan, uang keluar Dr akun lawan / Kr rekening.
      */
     public function tandaiPenyesuaian(
@@ -585,7 +742,7 @@ class ReconciliationController extends Controller
         return response()->json(BankReconMatchingService::lineArray($line->fresh()));
     }
 
-    /** Batalkan penandaan penyesuaian (selama run belum diselesaikan). */
+    /** Batalkan penandaan penyesuaian (selama belum di-approve). */
     public function batalkanPenyesuaian(
         Request $request,
         ReconciliationRun $reconciliation,
@@ -598,6 +755,7 @@ class ReconciliationController extends Controller
         if ($line->matched_type !== BankStatementLine::TIPE_PENYESUAIAN) {
             return response()->json(['message' => 'Baris ini bukan jurnal penyesuaian.'], 422);
         }
+        $this->assertBelumApprove($line);
 
         $line->update([
             'matched_type' => null,
@@ -697,22 +855,24 @@ class ReconciliationController extends Controller
         $this->assertInProgress($reconciliation);
 
         $data = $request->validate([
-            'bank_closing_balance' => ['required', 'numeric'],
             'konfirmasi_selisih' => ['nullable', 'boolean'],
             'notes' => ['nullable', 'string', 'max:1000'],
-        ], [
-            'bank_closing_balance.required' => 'Isi saldo akhir sesuai rekening koran bank.',
         ]);
 
-        // Periode tutup buku dicek dulu, sebelum jurnal apa pun dibuat.
-        $this->cekPeriodePenyesuaian($reconciliation);
+        // Saldo akhir rekening koran berasal dari file yang diunggah, bukan
+        // ketikan — tanpa itu rekonsiliasi tidak bisa diselesaikan.
+        if ($reconciliation->bank_closing_balance === null) {
+            $pesan = 'Saldo akhir rekening koran belum ada. Unggah file rekening koran yang memuat saldo (kolom Saldo atau baris Saldo Akhir).';
+
+            return response()->json(['message' => $pesan, 'errors' => ['bank_closing_balance' => [$pesan]]], 422);
+        }
 
         // Kontrol akhir: saldo koran (disesuaikan dengan transaksi aplikasi
         // yang belum muncul di bank) harus sama dengan saldo buku rekening per
         // akhir periode. Dihitung SEBELUM jurnal dibuat — jurnal yang lahir
         // saat selesai sudah ikut diproyeksikan.
         $posisi = $this->posisiSaldo($reconciliation, BankReconMatchingService::systemRows($reconciliation));
-        $koran = (float) $data['bank_closing_balance'];
+        $koran = (float) $reconciliation->bank_closing_balance;
         $koranDisesuaikan = $koran + $posisi['belum_di_koran_masuk'] - $posisi['belum_di_koran_keluar'];
         $selisih = round($koranDisesuaikan - $posisi['saldo_buku_akhir'], 2);
         $catatan = trim((string) ($data['notes'] ?? ''));
@@ -730,220 +890,35 @@ class ReconciliationController extends Controller
         }
         $systemBalance = $posisi['saldo_buku_akhir'];
 
-        // Jurnal setoran kas tunai dibuat DI SINI, bukan saat ditandai:
-        // selama rekonsiliasi belum selesai, penandaannya masih boleh
-        // berubah (FV-52 poin 5).
-        $this->bukukanSetoranTunai($reconciliation, $request);
+        // Tutup bulan: pasangan tersimpan yang belum di-approve ikut
+        // di-approve (jurnal settlement KM / setoran / penyesuaian diposting),
+        // semuanya atau tidak sama sekali.
+        DB::transaction(function () use ($reconciliation, $request, $systemBalance, $koran, $koranDisesuaikan, $catatan) {
+            $belum = $reconciliation->bankLines()
+                ->whereNotNull('matched_type')
+                ->whereNull('approved_at')
+                ->orderBy('date')->orderBy('id')
+                ->get();
+            foreach ($belum as $line) {
+                RekonPosting::approve($reconciliation, $line, $request->user());
+            }
 
-        // Sama halnya transfer settlement KalyanaMitta: komisi + uang masuk
-        // baru dijurnal, dan donasinya baru settled, saat rekon selesai.
-        $this->bukukanSettlementKm($reconciliation, $request);
-
-        // Begitu pula jurnal penyesuaian (biaya admin, bunga, tarik tunai).
-        $this->bukukanPenyesuaian($reconciliation, $request);
-
-        $reconciliation->update([
-            'status' => 'completed',
-            'system_balance' => $systemBalance,
-            'bank_closing_balance' => $koran,
-            'adjusted_balance' => $koranDisesuaikan,
-            'notes' => $catatan !== '' ? $catatan : $reconciliation->notes,
-            'completed_by' => $request->user()?->id,
-            'completed_at' => now(),
-        ]);
+            $reconciliation->update([
+                'status' => 'completed',
+                'system_balance' => $systemBalance,
+                'bank_closing_balance' => $koran,
+                'adjusted_balance' => $koranDisesuaikan,
+                'notes' => $catatan !== '' ? $catatan : $reconciliation->notes,
+                'completed_by' => $request->user()?->id,
+                'completed_at' => now(),
+            ]);
+        });
 
         // Kabar "sudah direkon" ke KM. Gagal kirim tidak menggagalkan rekon:
         // barisnya tetap pending dan dikirim ulang oleh km:kirim-kabar-rekon.
-        try {
-            KmRekonNotifier::kirimTertunda();
-        } catch (\Throwable $e) {
-            Log::warning('Kabar rekon ke KM gagal', ['error' => $e->getMessage()]);
-        }
+        $this->kirimKabarKm();
 
         return response()->json($this->runArray($reconciliation->fresh()->load('bankAccount')));
-    }
-
-    /**
-     * Bukukan settlement KM untuk tiap baris koran yang dicocokkan ke
-     * km_settlement di run ini (lihat KmSettlementPosting).
-     */
-    private function bukukanSettlementKm(ReconciliationRun $reconciliation, Request $request): void
-    {
-        $baris = $reconciliation->bankLines()
-            ->where('matched_type', BankStatementLine::TIPE_KM_SETTLEMENT)
-            ->get();
-
-        DB::transaction(function () use ($baris, $reconciliation, $request) {
-            foreach ($baris as $line) {
-                $settlement = KmSettlement::query()->lockForUpdate()->find($line->matched_id);
-                if ($settlement === null) {
-                    continue;
-                }
-                KmSettlementPosting::post($settlement, $line, $reconciliation, $request->user()?->id);
-            }
-        });
-    }
-
-    /**
-     * Buat jurnal setoran untuk tiap baris yang ditandai setoran kas tunai:
-     * Dr akun rekening yang direkonsiliasi / Kr 1115, bertanggal sesuai
-     * rekening koran, dengan vihara asal uangnya.
-     *
-     * Bukan pendapatan — hanya memindahkan uang yang SUDAH diakui saat
-     * penerimaannya diposting.
-     */
-    private function bukukanSetoranTunai(ReconciliationRun $reconciliation, Request $request): void
-    {
-        $baris = $reconciliation->bankLines()
-            ->where('matched_type', BankStatementLine::TIPE_SETORAN_TUNAI)
-            ->whereNull('setoran_journal_entry_id')
-            ->get();
-
-        if ($baris->isEmpty()) {
-            return;
-        }
-
-        $rekening = $reconciliation->bankAccount;
-        $akunBank = $rekening?->coa_account_code;
-        if (! $akunBank) {
-            abort(422, 'Rekening rekonsiliasi belum punya akun COA, jadi setoran tidak bisa dijurnal.');
-        }
-
-        DB::transaction(function () use ($baris, $reconciliation, $rekening, $akunBank, $request) {
-            foreach ($baris as $line) {
-                $nominal = (float) $line->debit;
-                if ($nominal <= 0) {
-                    continue;
-                }
-
-                $desc = 'Setoran kas tunai ke '.$reconciliation->bankAccount->label()
-                    .' — '.$line->description;
-
-                $jurnal = \App\Models\JournalEntry::create([
-                    // Runnya sendiri tidak punya entity_id; yayasannya diambil
-                    // dari rekening yang direkonsiliasi.
-                    'entity_id' => $rekening->entity_id,
-                    'vihara_id' => $line->setoran_vihara_id,
-                    'entry_date' => $line->date,
-                    'reference_type' => 'setoran_tunai',
-                    'reference_id' => $line->id,
-                    'description' => $desc,
-                    'total_debit' => $nominal,
-                    'total_credit' => $nominal,
-                    'status' => 'posted',
-                    'posted_at' => now(),
-                    'posted_by_user_id' => $request->user()?->id,
-                    'created_by_user_id' => $request->user()?->id,
-                ]);
-
-                \App\Models\JournalLine::create([
-                    'journal_entry_id' => $jurnal->id,
-                    'account_code' => $akunBank,
-                    'bank_account_id' => $rekening->id,
-                    'debit' => $nominal,
-                    'credit' => 0,
-                    'description' => $desc,
-                ]);
-                \App\Models\JournalLine::create([
-                    'journal_entry_id' => $jurnal->id,
-                    'account_code' => '1115',
-                    'debit' => 0,
-                    'credit' => $nominal,
-                    'description' => $desc,
-                ]);
-
-                $line->update(['setoran_journal_entry_id' => $jurnal->id]);
-            }
-        });
-    }
-
-    /** Baris penyesuaian yang belum berjurnal. */
-    private function barisPenyesuaian(ReconciliationRun $reconciliation): \Illuminate\Database\Eloquent\Collection
-    {
-        return $reconciliation->bankLines()
-            ->where('matched_type', BankStatementLine::TIPE_PENYESUAIAN)
-            ->whereNull('penyesuaian_journal_entry_id')
-            ->get();
-    }
-
-    private function cekPeriodePenyesuaian(ReconciliationRun $reconciliation): void
-    {
-        $entityId = $reconciliation->bankAccount?->entity_id;
-        if ($entityId === null) {
-            return;
-        }
-        foreach ($this->barisPenyesuaian($reconciliation) as $line) {
-            PeriodLockService::guard($entityId, $line->date->toDateString(), 'date');
-        }
-    }
-
-    /**
-     * Jurnal penyesuaian untuk tiap baris yang ditandai: uang masuk
-     * Dr rekening / Kr akun lawan, uang keluar Dr akun lawan / Kr rekening,
-     * bertanggal sesuai rekening koran.
-     */
-    private function bukukanPenyesuaian(ReconciliationRun $reconciliation, Request $request): void
-    {
-        $baris = $this->barisPenyesuaian($reconciliation);
-        if ($baris->isEmpty()) {
-            return;
-        }
-
-        $rekening = $reconciliation->bankAccount;
-        $akunBank = $rekening?->coa_account_code;
-        if (! $akunBank) {
-            abort(422, 'Rekening rekonsiliasi belum punya akun COA, jadi penyesuaian tidak bisa dijurnal.');
-        }
-        $namaAkun = Account::query()->whereIn('code', $baris->pluck('penyesuaian_account_code'))
-            ->pluck('name', 'code');
-
-        DB::transaction(function () use ($baris, $rekening, $akunBank, $namaAkun, $request) {
-            foreach ($baris as $line) {
-                $masuk = (float) $line->debit > 0;
-                $nominal = $masuk ? (float) $line->debit : (float) $line->credit;
-                if ($nominal <= 0) {
-                    continue;
-                }
-                $lawan = $line->penyesuaian_account_code;
-                $desc = 'Penyesuaian rekonsiliasi '.$rekening->label()
-                    .' — '.($namaAkun[$lawan] ?? $lawan).' — '.$line->description;
-                $desc = mb_substr($desc, 0, 255);
-
-                $jurnal = \App\Models\JournalEntry::create([
-                    'entity_id' => $rekening->entity_id,
-                    'vihara_id' => $line->penyesuaian_vihara_id,
-                    'entry_date' => $line->date,
-                    'reference_type' => \App\Services\RekeningJurnal::PENYESUAIAN,
-                    'reference_id' => $line->id,
-                    'description' => $desc,
-                    'total_debit' => $nominal,
-                    'total_credit' => $nominal,
-                    'status' => 'posted',
-                    'posted_at' => now(),
-                    'posted_by_user_id' => $request->user()?->id,
-                    'created_by_user_id' => $request->user()?->id,
-                ]);
-
-                \App\Models\JournalLine::create([
-                    'journal_entry_id' => $jurnal->id,
-                    'account_code' => $masuk ? $akunBank : $lawan,
-                    'bank_account_id' => $masuk ? $rekening->id : null,
-                    'debit' => $nominal,
-                    'credit' => 0,
-                    'description' => $desc,
-                ]);
-                \App\Models\JournalLine::create([
-                    'journal_entry_id' => $jurnal->id,
-                    'account_code' => $masuk ? $lawan : $akunBank,
-                    'bank_account_id' => $masuk ? null : $rekening->id,
-                    'debit' => 0,
-                    'credit' => $nominal,
-                    'description' => $desc,
-                ]);
-
-                $line->update(['penyesuaian_journal_entry_id' => $jurnal->id]);
-            }
-        });
     }
 
     public function destroy(Request $request, ReconciliationRun $reconciliation): JsonResponse
@@ -952,6 +927,11 @@ class ReconciliationController extends Controller
 
         if ($reconciliation->status !== 'in_progress') {
             return response()->json(['message' => 'Hanya run in_progress yang bisa dihapus.'], 422);
+        }
+        if ($reconciliation->bankLines()->whereNotNull('approved_at')->exists()) {
+            return response()->json([
+                'message' => 'Rekonsiliasi ini sudah punya pasangan yang di-approve. Batalkan approve-nya dulu sebelum menghapus.',
+            ], 422);
         }
         $reconciliation->delete();
 
@@ -1139,6 +1119,9 @@ class ReconciliationController extends Controller
             'status' => $run->status,
             'bank_opening_balance' => $run->bank_opening_balance,
             'bank_closing_balance' => $run->bank_closing_balance,
+            // Sumber saldo akhir koran: tanggal mutasi terakhir & nama file.
+            'bank_balance_date' => $run->bank_balance_date?->toDateString(),
+            'bank_balance_file' => $run->bank_balance_file,
             'system_balance' => $run->system_balance,
             'adjusted_balance' => $run->adjusted_balance,
             'notes' => $run->notes,
@@ -1205,6 +1188,15 @@ class ReconciliationController extends Controller
         if ($run->status !== 'in_progress') {
             abort(response()->json([
                 'message' => "Run berstatus {$run->status} — sudah tidak bisa dimodifikasi.",
+            ], 422));
+        }
+    }
+
+    private function assertBelumApprove(BankStatementLine $line): void
+    {
+        if ($line->approved_at !== null) {
+            abort(response()->json([
+                'message' => 'Pasangan ini sudah di-approve dan jurnalnya sudah diposting. Batalkan approve-nya dulu.',
             ], 422));
         }
     }

@@ -201,17 +201,24 @@ class BankReconMatchingService
         $matched = [];
         $onlyKoran = [];
 
+        // Saran yang pernah dilepas admin tidak disarankan lagi.
+        $ditolak = DB::table('rekon_saran_ditolak')
+            ->whereIn('bank_statement_line_id', $freeLines->pluck('id'))
+            ->get(['bank_statement_line_id', 'matched_type', 'matched_id'])
+            ->mapWithKeys(fn ($r) => ["{$r->bank_statement_line_id}|{$r->matched_type}|{$r->matched_id}" => true]);
+
         foreach ($freeLines as $line) {
             $lineAmount = (float) ($line->debit > 0 ? $line->debit : $line->credit);
             $direction = $line->debit > 0 ? 'masuk' : 'keluar';
             $best = null;
+            $boleh = fn (array $row) => ! isset($ditolak["{$line->id}|{$row['type']}|{$row['id']}"]);
 
             // Settlement KM: dicocokkan lewat KODE GROUP di berita transfer
             // (+ nominal net harus sama), tanpa jendela tanggal. Tanpa kode,
             // settlement tidak pernah dicocokkan otomatis — terlalu berisiko
             // salah menandai donasi settled.
             foreach ($freeRows as $idx => $row) {
-                if (isset($used[$idx]) || $row['type'] !== BankStatementLine::TIPE_KM_SETTLEMENT
+                if (isset($used[$idx]) || $row['type'] !== BankStatementLine::TIPE_KM_SETTLEMENT || ! $boleh($row)
                     || $direction !== 'masuk' || ! self::beritaMemuatKode($line->description, $row['ref'] ?? '')) {
                     continue;
                 }
@@ -223,7 +230,7 @@ class BankReconMatchingService
             }
 
             foreach ($best === null ? $freeRows : [] as $idx => $row) {
-                if (isset($used[$idx]) || $row['direction'] !== $direction
+                if (isset($used[$idx]) || $row['direction'] !== $direction || ! $boleh($row)
                     || $row['type'] === BankStatementLine::TIPE_KM_SETTLEMENT) {
                     continue;
                 }
@@ -370,6 +377,19 @@ class BankReconMatchingService
         return $candidates;
     }
 
+    /** Catat saran yang dilepas admin (idempoten). */
+    public static function tolak(BankStatementLine $line, string $type, int $id, ?int $userId): void
+    {
+        DB::table('rekon_saran_ditolak')->insertOrIgnore([
+            'bank_statement_line_id' => $line->id,
+            'matched_type' => $type,
+            'matched_id' => $id,
+            'user_id' => $userId,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+    }
+
     /** Serialisasi baris koran (dipakai preview & endpoint show). */
     public static function lineArray(BankStatementLine $line): array
     {
@@ -389,6 +409,8 @@ class BankReconMatchingService
             'penyesuaian_account_code' => $line->penyesuaian_account_code,
             'penyesuaian_vihara_id' => $line->penyesuaian_vihara_id,
             'journal_entry_id' => $line->setoran_journal_entry_id ?? $line->penyesuaian_journal_entry_id,
+            // Pasangan sudah di-approve (jurnal rekonsiliasinya sudah diposting).
+            'approved_at' => $line->approved_at?->toIso8601String(),
         ];
     }
 

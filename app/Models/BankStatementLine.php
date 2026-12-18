@@ -12,6 +12,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
     'status', 'source', 'signature', 'notes',
     'setoran_vihara_id', 'setoran_journal_entry_id',
     'penyesuaian_account_code', 'penyesuaian_vihara_id', 'penyesuaian_journal_entry_id',
+    'approved_at', 'approved_by_user_id',
 ])]
 class BankStatementLine extends Model
 {
@@ -29,7 +30,7 @@ class BankStatementLine extends Model
 
     /**
      * Transfer settlement dari KalyanaMitta (km_settlements). Jurnalnya baru
-     * dibuat saat rekonsiliasi diselesaikan — lihat KmSettlementPosting.
+     * dibuat saat pasangannya di-approve — lihat RekonPosting.
      */
     public const TIPE_KM_SETTLEMENT = 'km_settlement';
 
@@ -54,6 +55,7 @@ class BankStatementLine extends Model
     {
         return [
             'date' => 'date',
+            'approved_at' => 'datetime',
             'debit' => 'decimal:2',
             'credit' => 'decimal:2',
         ];

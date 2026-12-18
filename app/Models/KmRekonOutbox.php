@@ -12,7 +12,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * KmRekonNotifier). pending → sent; failed hanya bila KM menolak isinya (422).
  */
 #[Fillable([
-    'km_settlement_id', 'ref', 'payload', 'status', 'attempts',
+    'km_settlement_id', 'ref', 'jenis', 'payload', 'status', 'attempts',
     'last_error', 'last_response', 'sent_at',
 ])]
 class KmRekonOutbox extends Model
@@ -22,6 +22,10 @@ class KmRekonOutbox extends Model
     public const STATUS_PENDING = 'pending';
     public const STATUS_SENT = 'sent';
     public const STATUS_FAILED = 'failed';
+
+    /** Kabar "sudah direkon" / "rekonnya dibatalkan". */
+    public const JENIS_REKON = 'reconciled';
+    public const JENIS_BATAL = 'unreconciled';
 
     protected $table = 'km_rekon_outbox';
 

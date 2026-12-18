@@ -35,9 +35,28 @@ class KmWebhookTest extends TestCase
     use RefreshDatabase;
 
     /** Payload selesai rekon untuk test yang tidak menguji saldo akhir. */
-    private const SELESAI = ['bank_closing_balance' => 0, 'konfirmasi_selisih' => true, 'notes' => 'uji'];
+    private const SELESAI = ['konfirmasi_selisih' => true, 'notes' => 'uji'];
 
     private const TOKEN = 'test-km-webhook-token';
+
+    /** Saldo akhir rekening koran seperti hasil unggah file (tes tanpa file). */
+    private function saldoKoran(int|string $runId, float $saldo): void
+    {
+        DB::table('reconciliation_runs')->where('id', $runId)->update([
+            'bank_closing_balance' => $saldo,
+            'bank_balance_date' => DB::raw('period_end'),
+            'bank_balance_file' => 'uji.csv',
+        ]);
+    }
+
+    private function selesaikan(int|string $runId): \Illuminate\Testing\TestResponse
+    {
+        if (DB::table('reconciliation_runs')->where('id', $runId)->value('bank_closing_balance') === null) {
+            $this->saldoKoran($runId, 0);
+        }
+
+        return $this->postJson("/api/reconciliation/{$runId}/complete", self::SELESAI);
+    }
 
     protected function setUp(): void
     {
@@ -217,7 +236,8 @@ class KmWebhookTest extends TestCase
             ->assertJsonPath('posisi_saldo.saldo_buku_akhir', 740000);
 
         // 5. Rekonsiliasi diselesaikan → jurnal komisi + uang masuk, donasi settled.
-        $this->postJson("/api/reconciliation/{$runId}/complete", ['bank_closing_balance' => 740000])->assertSuccessful()
+        $this->saldoKoran($runId, 740000);
+        $this->postJson("/api/reconciliation/{$runId}/complete", [])->assertSuccessful()
             ->assertJsonPath('system_balance', '740000.00');
 
         $settlement->refresh();
@@ -279,7 +299,7 @@ class KmWebhookTest extends TestCase
             'line_id' => $lineId, 'matched_type' => 'km_settlement', 'matched_id' => $settlement->id,
         ])->assertSuccessful();
         $this->postJson("/api/reconciliation/{$runId}/unmatch", ['line_id' => $lineId])->assertSuccessful();
-        $this->postJson("/api/reconciliation/{$runId}/complete", self::SELESAI)->assertSuccessful();
+        $this->selesaikan($runId)->assertSuccessful();
 
         $this->assertSame('menunggu_rekon', $settlement->fresh()->status);
         $this->assertSame('ditransfer', KmDonation::where('km_donation_id', 123)->value('status'));

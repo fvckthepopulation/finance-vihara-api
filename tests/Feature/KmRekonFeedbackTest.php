@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Models\KmDonation;
 use App\Models\KmRekonOutbox;
 use App\Models\KmSettlement;
 use App\Models\User;
@@ -30,13 +31,32 @@ class KmRekonFeedbackTest extends TestCase
     use RefreshDatabase;
 
     /** Payload selesai rekon untuk test yang tidak menguji saldo akhir. */
-    private const SELESAI = ['bank_closing_balance' => 0, 'konfirmasi_selisih' => true, 'notes' => 'uji'];
+    private const SELESAI = ['konfirmasi_selisih' => true, 'notes' => 'uji'];
 
     private const WEBHOOK_TOKEN = 'test-km-webhook-token';
 
     private const KM_URL = 'https://km.test';
 
     private const KM_TOKEN = 'token-ke-km';
+
+    /** Saldo akhir rekening koran seperti hasil unggah file (tes tanpa file). */
+    private function saldoKoran(int|string $runId, float $saldo): void
+    {
+        DB::table('reconciliation_runs')->where('id', $runId)->update([
+            'bank_closing_balance' => $saldo,
+            'bank_balance_date' => DB::raw('period_end'),
+            'bank_balance_file' => 'uji.csv',
+        ]);
+    }
+
+    private function selesaikan(int|string $runId): \Illuminate\Testing\TestResponse
+    {
+        if (DB::table('reconciliation_runs')->where('id', $runId)->value('bank_closing_balance') === null) {
+            $this->saldoKoran($runId, 0);
+        }
+
+        return $this->postJson("/api/reconciliation/{$runId}/complete", self::SELESAI);
+    }
 
     protected function setUp(): void
     {
@@ -62,7 +82,7 @@ class KmRekonFeedbackTest extends TestCase
     }
 
     /** Dua donasi + settlement GRP-26120001, lalu rekon yang mencocokkan transfernya (belum selesai). */
-    private function settlementSiapRekon(): array
+    private function settlementSiapRekon(bool $terapkan = true): array
     {
         foreach ([[123, 'KM-DON-1', 500000], [124, 'KM-DON-2', 250000]] as [$id, $ref, $amount]) {
             $this->postJson('/api/webhooks/km/donations/paid', ['donation' => [
@@ -87,7 +107,9 @@ class KmRekonFeedbackTest extends TestCase
             'date' => '2026-07-16', 'description' => 'TRSF CR GRP-26120001 KALYANAMITTA',
             'direction' => 'masuk', 'amount' => 740000,
         ])->assertSuccessful();
-        $this->postJson("/api/reconciliation/{$runId}/apply-matches")->assertSuccessful();
+        if ($terapkan) {
+            $this->postJson("/api/reconciliation/{$runId}/apply-matches")->assertSuccessful();
+        }
 
         return [$settlement, $runId];
     }
@@ -101,7 +123,7 @@ class KmRekonFeedbackTest extends TestCase
         Http::assertNothingSent();
         $this->assertSame(0, KmRekonOutbox::count());
 
-        $this->postJson("/api/reconciliation/{$runId}/complete", self::SELESAI)->assertSuccessful();
+        $this->selesaikan($runId)->assertSuccessful();
 
         Http::assertSent(function (Request $r) {
             return $r->url() === self::KM_URL.'/api/v1/vihara-finance/donations/reconciled'
@@ -123,7 +145,7 @@ class KmRekonFeedbackTest extends TestCase
         Http::fake();
         [, $runId] = $this->settlementSiapRekon();
 
-        $this->postJson("/api/reconciliation/{$runId}/complete", self::SELESAI)->assertSuccessful();
+        $this->selesaikan($runId)->assertSuccessful();
 
         Http::assertNothingSent();
         $this->assertSame('pending', KmRekonOutbox::firstOrFail()->status);
@@ -140,7 +162,7 @@ class KmRekonFeedbackTest extends TestCase
             ->push(['matched' => 2, 'unknown' => [], 'orders_completed' => 2]);
         [$settlement, $runId] = $this->settlementSiapRekon();
 
-        $this->postJson("/api/reconciliation/{$runId}/complete", self::SELESAI)->assertSuccessful();
+        $this->selesaikan($runId)->assertSuccessful();
         $this->assertSame('settled', $settlement->fresh()->status);
 
         $row = KmRekonOutbox::firstOrFail();
@@ -158,7 +180,7 @@ class KmRekonFeedbackTest extends TestCase
         config(['services.km_api.recon_feedback_enabled' => false]);
         Http::fake();
         [$settlement, $runId] = $this->settlementSiapRekon();
-        $this->postJson("/api/reconciliation/{$runId}/complete", self::SELESAI)->assertSuccessful();
+        $this->selesaikan($runId)->assertSuccessful();
 
         // Seolah settlement ini settled sebelum fitur ada: belum punya antrean.
         KmRekonOutbox::query()->delete();
@@ -191,10 +213,129 @@ class KmRekonFeedbackTest extends TestCase
         Http::fake();
         [, $runId] = $this->settlementSiapRekon();
 
-        $this->postJson("/api/reconciliation/{$runId}/complete", self::SELESAI)->assertSuccessful();
+        $this->selesaikan($runId)->assertSuccessful();
 
         Http::assertNothingSent();
         $this->assertSame('pending', KmRekonOutbox::firstOrFail()->status);
         $this->assertSame(0, DB::table('km_rekon_outbox')->value('attempts'));
+    }
+
+    private function saldoAkun(string $kode): float
+    {
+        return (float) DB::table('journal_lines as l')
+            ->join('journal_entries as e', 'e.id', '=', 'l.journal_entry_id')
+            ->where('e.status', 'posted')->where('l.account_code', $kode)
+            ->selectRaw('COALESCE(SUM(l.debit) - SUM(l.credit), 0) AS s')->value('s');
+    }
+
+    public function test_approve_memposting_tanpa_selesai_dan_batal_approve_membalik_semuanya(): void
+    {
+        Http::fake([self::KM_URL.'/*' => Http::response(['ok' => true])]);
+        [$settlement, $runId] = $this->settlementSiapRekon();
+        $lineId = (int) DB::table('bank_statement_lines')->where('reconciliation_run_id', $runId)->value('id');
+        $this->assertEqualsWithDelta(750000, $this->saldoAkun('1160'), 0.001);
+
+        // Approve: jurnal komisi + uang masuk, donasi settled, kabar ke KM —
+        // tanpa menyelesaikan rekonsiliasi.
+        $this->postJson("/api/reconciliation/{$runId}/approve", ['pairs' => [['line_id' => $lineId]]])
+            ->assertOk()->assertJsonPath('approved', 1);
+        $settlement->refresh();
+        $this->assertSame('settled', $settlement->status);
+        $this->assertSame('in_progress', DB::table('reconciliation_runs')->where('id', $runId)->value('status'));
+        $this->assertSame(2, KmDonation::where('status', 'settled')->count());
+        $this->assertEqualsWithDelta(0, $this->saldoAkun('1160'), 0.001);
+        $this->assertEqualsWithDelta(10000, $this->saldoAkun('7140'), 0.001);
+        $this->assertNotNull(DB::table('bank_statement_lines')->where('id', $lineId)->value('approved_at'));
+        Http::assertSent(fn ($r) => str_ends_with($r->url(), '/donations/reconciled'));
+        $komisiLama = $settlement->komisi_pembayaran_id;
+        $jurnalLama = $settlement->journal_entry_id;
+
+        // Sudah di-approve → tidak bisa dilepas; batal approve wajib beralasan.
+        $this->postJson("/api/reconciliation/{$runId}/unmatch", ['line_id' => $lineId])->assertStatus(422);
+        $this->postJson("/api/reconciliation/{$runId}/batal-approve", ['line_id' => $lineId])
+            ->assertStatus(422)->assertJsonValidationErrors('alasan');
+
+        $this->postJson("/api/reconciliation/{$runId}/batal-approve", [
+            'line_id' => $lineId, 'alasan' => 'Salah pasangan transfer',
+        ])->assertOk()->assertJsonPath('line.approved_at', null)->assertJsonPath('line.matched_type', 'km_settlement');
+
+        // Semua kembali: jurnal dibalik (asli tetap ada), status settlement &
+        // donasi, saldo 1160 & 7140, dan KM dikabari pembatalannya.
+        $settlement->refresh();
+        $this->assertSame('menunggu_rekon', $settlement->status);
+        $this->assertNull($settlement->journal_entry_id);
+        $this->assertNull($settlement->komisi_pembayaran_id);
+        $this->assertSame(2, KmDonation::where('status', 'ditransfer')->whereNull('settled_at')->count());
+        $this->assertSame('cancelled', DB::table('pembayaran')->where('id', $komisiLama)->value('status'));
+        $this->assertNotNull(DB::table('journal_entries')->where('id', $jurnalLama)->value('voided_at'));
+        $this->assertSame(1, DB::table('journal_entries')->where('reference_type', 'km_settlement_void')->count());
+        $this->assertEqualsWithDelta(750000, $this->saldoAkun('1160'), 0.001);
+        $this->assertEqualsWithDelta(0, $this->saldoAkun('7140'), 0.001);
+        Http::assertSent(fn ($r) => str_ends_with($r->url(), '/donations/unreconciled')
+            && $r['ref'] === 'GRP-26120001' && $r['km_donation_ids'] === [123, 124]
+            && $r['reason'] === 'Salah pasangan transfer');
+        $this->assertSame(['reconciled', 'unreconciled'], DB::table('km_rekon_outbox')->orderBy('id')->pluck('jenis')->all());
+
+        // Approve ulang → diposting lagi, kabar "direkon" dikirim lagi.
+        $this->postJson("/api/reconciliation/{$runId}/approve", ['pairs' => [['line_id' => $lineId]]])->assertOk();
+        $settlement->refresh();
+        $this->assertSame('settled', $settlement->status);
+        $this->assertNotSame($komisiLama, $settlement->komisi_pembayaran_id);
+        $this->assertEqualsWithDelta(0, $this->saldoAkun('1160'), 0.001);
+        $this->assertEqualsWithDelta(10000, $this->saldoAkun('7140'), 0.001);
+        $this->assertSame(['reconciled', 'unreconciled', 'reconciled'], DB::table('km_rekon_outbox')->orderBy('id')->pluck('jenis')->all());
+
+        // Buku besar tetap seimbang.
+        $this->assertEqualsWithDelta(
+            (float) DB::table('journal_lines')->sum('debit'),
+            (float) DB::table('journal_lines')->sum('credit'),
+            0.001,
+        );
+    }
+
+    public function test_batal_approve_sebelum_kabar_terkirim_cukup_membuang_kabarnya(): void
+    {
+        config(['services.km_api.recon_feedback_enabled' => false]);
+        Http::fake();
+        [, $runId] = $this->settlementSiapRekon();
+        $lineId = (int) DB::table('bank_statement_lines')->where('reconciliation_run_id', $runId)->value('id');
+
+        $this->postJson("/api/reconciliation/{$runId}/approve", ['pairs' => [['line_id' => $lineId]]])->assertOk();
+        $this->assertSame(1, DB::table('km_rekon_outbox')->where('status', 'pending')->count());
+
+        $this->postJson("/api/reconciliation/{$runId}/batal-approve", ['line_id' => $lineId, 'alasan' => 'Uji batal'])->assertOk();
+        $this->assertSame(0, DB::table('km_rekon_outbox')->count());
+        Http::assertNothingSent();
+    }
+
+    public function test_saran_bisa_langsung_di_approve_atau_dilepas(): void
+    {
+        Http::fake([self::KM_URL.'/*' => Http::response(['ok' => true])]);
+        [$settlement, $runId] = $this->settlementSiapRekon(terapkan: false);
+        $lineId = (int) DB::table('bank_statement_lines')->where('reconciliation_run_id', $runId)->value('id');
+
+        $saran = $this->getJson("/api/reconciliation/{$runId}")->assertOk()->json('preview.matched');
+        $this->assertCount(1, $saran);
+
+        // Saran dilepas → tidak disarankan lagi.
+        $this->postJson("/api/reconciliation/{$runId}/tolak-saran", [
+            'line_id' => $lineId, 'matched_type' => 'km_settlement', 'matched_id' => $settlement->id,
+        ])->assertOk();
+        $detail = $this->getJson("/api/reconciliation/{$runId}")->assertOk();
+        $this->assertSame([], $detail->json('preview.matched'));
+        $this->assertCount(1, $detail->json('preview.only_koran'));
+
+        // Tetap bisa dipasangkan & di-approve langsung dari pilihan admin.
+        $this->postJson("/api/reconciliation/{$runId}/approve", ['pairs' => [[
+            'line_id' => $lineId, 'matched_type' => 'km_settlement', 'matched_id' => $settlement->id,
+        ]]])->assertOk()->assertJsonPath('approved', 1);
+        $this->assertSame('settled', $settlement->fresh()->status);
+
+        // Pasangan yang sudah berubah ditolak (data layar sudah basi).
+        $this->postJson("/api/reconciliation/{$runId}/batal-approve", ['line_id' => $lineId, 'alasan' => 'Uji ulang'])->assertOk();
+        $this->postJson("/api/reconciliation/{$runId}/approve", ['pairs' => [[
+            'line_id' => $lineId, 'matched_type' => 'penerimaan', 'matched_id' => 999,
+        ]]])->assertStatus(409);
+        $this->assertSame('menunggu_rekon', $settlement->fresh()->status);
     }
 }

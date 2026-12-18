@@ -10,7 +10,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 #[Fillable([
     'code', 'vihara_id', 'bank_account_id', 'account_code', 'period_month',
     'period_start', 'period_end',
-    'status', 'bank_opening_balance', 'bank_closing_balance', 'system_balance',
+    'status', 'bank_opening_balance', 'bank_closing_balance', 'bank_balance_date', 'bank_balance_file', 'system_balance',
     'adjusted_balance', 'started_by', 'started_at', 'completed_by', 'completed_at',
     'notes',
 ])]
@@ -25,6 +25,7 @@ class ReconciliationRun extends Model
             'period_end' => 'date',
             'started_at' => 'datetime',
             'completed_at' => 'datetime',
+            'bank_balance_date' => 'date',
             'bank_opening_balance' => 'decimal:2',
             'bank_closing_balance' => 'decimal:2',
             'system_balance' => 'decimal:2',

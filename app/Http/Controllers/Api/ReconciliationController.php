@@ -1016,7 +1016,11 @@ class ReconciliationController extends Controller
         $saldo = (float) DB::table('journal_lines')
             ->join('journal_entries', 'journal_entries.id', '=', 'journal_lines.journal_entry_id')
             ->where('journal_lines.account_code', '1160')
-            ->where('journal_entries.status', 'posted')
+            // Jurnal TERPOSTING (posted_at), sama dengan laporan keuangan.
+            // Bukan status = posted: jurnal manual yang dibatalkan berstatus
+            // cancelled sementara pembaliknya posted — saldo jadi kurang
+            // sebesar jurnal yang dibatalkan.
+            ->whereNotNull('journal_entries.posted_at')
             ->where('journal_entries.entry_date', '<=', $endD)
             ->when($viharaIds !== null, fn ($q) => $q->whereIn('journal_entries.vihara_id', $viharaIds))
             ->selectRaw('COALESCE(SUM(journal_lines.debit - journal_lines.credit),0) AS saldo')

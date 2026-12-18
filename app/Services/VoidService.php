@@ -103,6 +103,9 @@ class VoidService
                 JournalLine::create([
                     'journal_entry_id' => $pembalik->id,
                     'account_code' => $baris->account_code,
+                    // Rekening ikut, supaya pembalik jurnal manual tampil di
+                    // rekening yang sama dengan aslinya.
+                    'bank_account_id' => $baris->bank_account_id,
                     'debit' => $baris->credit,
                     'credit' => $baris->debit,
                     'description' => $desc,

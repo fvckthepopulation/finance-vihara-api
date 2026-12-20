@@ -17,6 +17,7 @@ use App\Services\BankStatementImportService;
 use App\Services\PeriodLockService;
 use App\Services\RekeningJurnal;
 use App\Services\RekonPosting;
+use App\Services\TransferKm;
 use App\Services\ViharaScopeService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -1062,9 +1063,12 @@ class ReconciliationController extends Controller
             'komisi' => ['total' => number_format((float) $komisi->total, 2, '.', ''), 'count' => (int) $komisi->n],
             'settled' => [
                 'total' => number_format((float) $settled->total, 2, '.', ''),
+                // Yang benar-benar masuk rekening: donasi dikurangi komisi.
+                'neto' => TransferKm::fmt(TransferKm::netoMasuk($startD, $endD, $viharaIds)),
                 'count' => (int) $settled->n,
             ],
             'saldo_1160' => number_format($saldo, 2, '.', ''),
+            'rincian_1160' => TransferKm::rincian(TransferKm::posisi($endD, $viharaIds), $saldo),
             'pending' => $pending,
             'settlements' => $settlements,
         ]);

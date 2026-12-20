@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Account;
 use App\Models\Entity;
 use App\Models\Vihara;
+use App\Services\TransferKm;
 use App\Services\ViharaScopeService;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
@@ -65,7 +66,7 @@ class LaporanController extends Controller
     private const ARUS_KAS_LABELS = [
         'penerimaan_transfer' => 'Penerimaan donasi — transfer bank',
         'penerimaan_tunai' => 'Penerimaan donasi — tunai',
-        'penerimaan_km_settled' => 'Penerimaan via platform KM (settled)',
+        'penerimaan_km_settled' => 'Penerimaan lewat KalyanaMitta (neto)',
         'pembayaran_program' => 'Pembayaran program / kegiatan',
         'pembayaran_admin' => 'Pembayaran administrasi & umum',
         'petty_usage' => 'Pemakaian kas kecil',
@@ -343,7 +344,7 @@ class LaporanController extends Controller
             'pendapatan_tp', 'pendapatan_dp', 'beban_program', 'beban_admin', 'beban_fundraising',
             'kenaikan_tp', 'kenaikan_dp', 'kas_setara', 'pg_clearing', 'aset_lainnya',
             'rekonsiliasi_sementara', 'total_aset', 'liabilitas', 'aset_neto_tp', 'aset_neto_dp',
-            'selisih', 'arus_kas_bersih',
+            'selisih', 'arus_kas_bersih', 'km_di_km', 'km_ditransfer', 'km_komisi', 'km_neto',
         ], 0.0);
         if ($jendela === []) {
             return [$kosong, []];
@@ -498,6 +499,8 @@ class LaporanController extends Controller
         }
 
         $pgClearing = $cum[self::AKUN_PG_CLEARING] ?? 0.0;
+        // Keterangan isi 1160 pada akhir periode (tidak mengubah total).
+        $transferKm = TransferKm::posisi($endD, $viharaFilter['ids'], $viharaFilter['ids'] === null ? ($viharaFilter['entity'] ?? null) : null);
 
         // Aset lancar lainnya (13xx uang muka) + saldo clearing/rekonsiliasi
         // sementara (9xxx — seharusnya Rp0 setelah rekonsiliasi selesai).
@@ -557,6 +560,7 @@ class LaporanController extends Controller
             'as_of' => $endD,
             'kas_setara' => ['rows' => $kasRows, 'total' => $this->fmt($kasTotal)],
             'pg_clearing' => $this->fmt($pgClearing),
+            'pg_rincian' => TransferKm::rincian($transferKm, $pgClearing),
             'aset_lainnya' => ['rows' => $asetLainRows, 'total' => $this->fmt($asetLainTotal)],
             'rekonsiliasi_sementara' => $this->fmt($rekonSementara),
             'total_aset' => $this->fmt($totalAset),
@@ -655,6 +659,10 @@ class LaporanController extends Controller
                 'aset_neto_dp' => $akhirDp,
                 'selisih' => $selisih,
                 'arus_kas_bersih' => $arusKasBersih,
+                'km_di_km' => $transferKm['di_km'],
+                'km_ditransfer' => $transferKm['ditransfer'],
+                'km_komisi' => $transferKm['komisi'],
+                'km_neto' => $transferKm['neto'],
             ],
         ];
     }
@@ -689,6 +697,12 @@ class LaporanController extends Controller
             'posisi' => [
                 'kas_setara' => $this->fmt($raw['kas_setara']),
                 'pg_clearing' => $this->fmt($raw['pg_clearing']),
+                'pg_rincian' => TransferKm::rincian([
+                    'di_km' => $raw['km_di_km'],
+                    'ditransfer' => $raw['km_ditransfer'],
+                    'komisi' => $raw['km_komisi'],
+                    'neto' => $raw['km_neto'],
+                ], $raw['pg_clearing']),
                 'aset_lainnya' => $this->fmt($raw['aset_lainnya']),
                 'rekonsiliasi_sementara' => $this->fmt($raw['rekonsiliasi_sementara']),
                 'total_aset' => $this->fmt($raw['total_aset']),
@@ -789,6 +803,10 @@ class LaporanController extends Controller
             . " WHEN je.reference_type = 'pembayaran' THEN"
             . " CASE WHEN pb.debit_account_code LIKE '{$programPrefix}%' THEN 'pembayaran_program'"
             . " ELSE 'pembayaran_admin' END"
+            // Uang dari KM masuk kas lewat jurnal settlement-nya; jurnal
+            // penerimaan donasi KM hanya menyentuh 1160. Pembaliknya (batal
+            // approve) di baris yang sama.
+            . " WHEN je.reference_type IN ('km_settlement', 'km_settlement_void') THEN 'penerimaan_km_settled'"
             . " WHEN je.reference_type IN ('petty_cash', 'petty_cash_movement') THEN 'petty_usage'"
             . " ELSE 'lainnya' END";
 

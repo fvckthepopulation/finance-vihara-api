@@ -163,6 +163,7 @@ Route::middleware(['auth:sanctum', 'user.aktif'])->group(function () {
 
     // Penerimaan Dana Umat — rekap penerimaan posted per kategori dana.
     Route::get('/dana-umat', [DanaUmatController::class, 'index'])->middleware('can:penerimaan.view');
+    Route::get('/km-transfers', [\App\Http\Controllers\Api\KmTransferController::class, 'index'])->middleware('can:penerimaan.view');
     // Informasi donasi KalyanaMitta yang belum lunas (dibaca langsung dari KM API).
     Route::get('/km/donasi-belum-dibayar', [\App\Http\Controllers\Api\KmUnpaidDonationController::class, 'index'])->middleware('can:penerimaan.view');
 

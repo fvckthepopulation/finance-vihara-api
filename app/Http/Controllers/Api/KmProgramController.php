@@ -66,13 +66,15 @@ class KmProgramController extends Controller
             ->selectRaw('km_donations.status, COUNT(*) as n, SUM(km_donations.amount) as s')
             ->get()
             ->mapWithKeys(fn ($r) => [$r->status => ['count' => (int) $r->n, 'amount' => round((float) $r->s, 2)]]);
+        $neto = $this->netoPerStatus($this->scoped($request, withStatus: false));
+        $kosong = ['komisi' => null, 'neto' => null];
 
         return response()->json([
             'data' => $rows,
             'total' => round((float) $rows->sum('total'), 2),
             'donation_count' => (int) $rows->sum('donation_count'),
             'by_status' => collect(array_keys(KmDonation::STATUS_LABELS))
-                ->mapWithKeys(fn ($k) => [$k => $byStatus[$k] ?? ['count' => 0, 'amount' => 0.0]]),
+                ->mapWithKeys(fn ($k) => [$k => ($byStatus[$k] ?? ['count' => 0, 'amount' => 0.0]) + ($neto[$k] ?? $kosong)]),
         ]);
     }
 
@@ -177,6 +179,33 @@ class KmProgramController extends Controller
     }
 
     // ------------------------------------------------------------------
+
+    /**
+     * Potongan & neto transfer KM atas donasi yang tersaring, per status.
+     *
+     * KM memotong per transfer, bukan per donasi. Jadi netonya hanya diisi
+     * bila semua transfer yang tersentuh tampil utuh; kalau sebagian donasinya
+     * tersaring (pencarian, kategori, periode), statusnya tidak dimasukkan.
+     *
+     * @return array<string, array{komisi: float, neto: float}>
+     */
+    private function netoPerStatus($q): array
+    {
+        $baris = $q
+            ->leftJoin('km_settlements as s', 's.id', '=', 'km_donations.settlement_id')
+            ->groupBy('km_donations.status', 's.id', 's.komisi', 's.net')
+            ->selectRaw('km_donations.status, s.id as sid, s.komisi, s.net, COUNT(*) as n')
+            ->selectRaw('(SELECT COUNT(*) FROM km_donations x WHERE x.settlement_id = s.id) as semua')
+            ->toBase()->get();
+
+        return $baris->groupBy('status')
+            ->filter(fn ($g) => $g->every(fn ($r) => $r->sid !== null && (int) $r->n === (int) $r->semua))
+            ->map(fn ($g) => [
+                'komisi' => round((float) $g->sum('komisi'), 2),
+                'neto' => round((float) $g->sum('net'), 2),
+            ])
+            ->all();
+    }
 
     /**
      * km_donations dalam jangkauan & periode pengguna, join penerimaan posted.

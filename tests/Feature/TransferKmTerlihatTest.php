@@ -246,6 +246,28 @@ class TransferKmTerlihatTest extends TestCase
         $this->assertSame('2026-07-16', $r['data'][0]['tanggal_koran']);
     }
 
+    public function test_kartu_status_donasi_memuat_neto_transfer(): void
+    {
+        $this->siapkan();
+        $kartu = fn (string $f = '') => $this->getJson("/api/km-programs?mode=ytd&year=2026{$f}")->assertOk()->json('by_status');
+
+        $k = $kartu();
+        $this->assertEquals(['count' => 2, 'amount' => 750000, 'komisi' => 10000, 'neto' => 740000], $k['ditransfer']);
+        // Belum ditransfer: potongannya belum diketahui.
+        $this->assertNull($k['paid']['neto']);
+        $this->assertNull($k['settled']['neto']);
+
+        // Hanya satu dari dua donasi transfer itu yang tampil → neto tidak bisa dipastikan.
+        $k = $kartu('&cari=KM-DON-1');
+        $this->assertEquals(500000, $k['ditransfer']['amount']);
+        $this->assertNull($k['ditransfer']['neto']);
+
+        $this->approve();
+        $k = $kartu();
+        $this->assertEquals(['count' => 2, 'amount' => 750000, 'komisi' => 10000, 'neto' => 740000], $k['settled']);
+        $this->assertNull($k['ditransfer']['neto']);
+    }
+
     public function test_transfer_lama_yang_belum_cocok_tetap_muncul(): void
     {
         $this->siapkan();

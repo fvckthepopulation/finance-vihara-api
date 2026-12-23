@@ -10,6 +10,7 @@ use App\Models\Pembayaran;
 use App\Models\TransactionCategory;
 use App\Models\TransactionName;
 use App\Services\PeriodLockService;
+use App\Services\TransaksiKm;
 use App\Services\ViharaScopeService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -371,6 +372,7 @@ class PembayaranController extends Controller
             'reason.min' => 'Alasan pembatalan terlalu singkat.',
         ]);
 
+        TransaksiKm::tolakPembatalan($pembayaran);
         VoidService::void($pembayaran, $request->user(), $data['reason'], 'Pembayaran');
 
         return response()->json($pembayaran->fresh());

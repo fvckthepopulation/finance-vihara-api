@@ -88,7 +88,7 @@ class TransferKm
             ->limit(200)
             ->get([
                 's.id', 's.ref', 's.settled_at', 's.gross', 's.komisi', 's.net', 's.status',
-                'b.bank_name', 'b.account_number', 'v.name as vihara_name',
+                's.bank_account_id', 'b.bank_name', 'b.account_number', 'v.name as vihara_name',
                 DB::raw("({$tgl}) AS tanggal_koran"),
                 DB::raw('(SELECT COUNT(*) FROM km_donations d WHERE d.settlement_id = s.id) AS jumlah_donasi'),
             ])
@@ -100,11 +100,42 @@ class TransferKm
                 'gross' => self::fmt((float) $r->gross),
                 'komisi' => self::fmt((float) $r->komisi),
                 'neto' => self::fmt((float) $r->net),
+                'bank_account_id' => $r->bank_account_id !== null ? (int) $r->bank_account_id : null,
                 'rekening' => trim("{$r->bank_name} {$r->account_number}") ?: null,
                 'vihara_name' => $r->vihara_name,
                 'status' => $r->status === KmSettlement::STATUS_SETTLED
                     ? KmSettlement::STATUS_SETTLED : KmSettlement::STATUS_MENUNGGU_REKON,
                 'tanggal_koran' => $r->tanggal_koran !== null ? substr((string) $r->tanggal_koran, 0, 10) : null,
+            ])
+            ->all();
+    }
+
+    /**
+     * Donasi di dalam satu transfer (satu group KM), terlama dulu.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public static function donasi(int $settlementId): array
+    {
+        return DB::table('km_donations as d')
+            ->leftJoin('penerimaan as p', 'p.id', '=', 'd.penerimaan_id')
+            ->leftJoin('km_program_groups as g', 'g.id', '=', 'd.program_group_id')
+            ->where('d.settlement_id', $settlementId)
+            ->orderBy('p.date')->orderBy('d.id')
+            ->get([
+                'd.id', 'd.ref', 'd.category', 'd.donor_name', 'd.donor_phone', 'd.amount', 'd.name as sesi',
+                'g.name as program', 'p.date', 'p.code as penerimaan_code',
+            ])
+            ->map(fn ($r) => [
+                'id' => (int) $r->id,
+                'ref' => $r->ref,
+                'tanggal' => $r->date !== null ? substr((string) $r->date, 0, 10) : null,
+                'donatur' => $r->donor_name,
+                'telepon' => $r->donor_phone,
+                'program' => $r->program ?? $r->sesi,
+                'category' => $r->category,
+                'penerimaan_code' => $r->penerimaan_code,
+                'jumlah' => self::fmt((float) $r->amount),
             ])
             ->all();
     }

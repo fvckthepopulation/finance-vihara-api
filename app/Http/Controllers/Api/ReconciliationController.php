@@ -160,6 +160,7 @@ class ReconciliationController extends Controller
             return response()->json([
                 'message' => "Rekonsiliasi {$bank->label()} periode {$data['period_month']} sudah pernah dibuat.",
                 'run_id' => $existing->id,
+                'run_status' => $existing->status,
             ], 422);
         }
 

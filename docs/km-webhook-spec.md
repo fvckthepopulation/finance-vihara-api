@@ -26,6 +26,8 @@ Accept: application/json
 - **Idempotent** — KM boleh retry request yang timeout/gagal. Event yang sudah
   pernah diproses dijawab `200` dengan `"already_processed": true` (bukan error),
   tanpa efek samping ganda.
+- **Kode bentrok ditolak** — `ref` yang sudah dipakai donasi/group **lain**
+  (juga yang masih ditahan) bukan kiriman ulang: dijawab `422` dan tidak dicatat.
 - **Validasi gagal** → `422` dengan bentuk standar Laravel:
   `{"message": "...", "errors": {"field": ["..."]}}`.
 - Semua timestamp dikirim ISO-8601 dengan offset (mis. `2026-07-15T08:00:00+07:00`).
@@ -72,6 +74,7 @@ ditolak lalu dikirim ulang tetap dijawab `202` dengan `pending_status:
 ```
 
 Event dengan `ref` yang sama dikirim ulang → `202` dengan `already_pending: true`.
+`ref` sama tetapi donasinya (`km_donation_id` / `km_donation_ids`) lain → `422`.
 
 Tanpa `vihara_ulid` (payload lama, masa peralihan) → dicari lewat
 `vihara_code` saja; kode tak terdaftar → `422`.
@@ -168,7 +171,7 @@ dikosongkan dan respons memuat `"name_matched": false`.
 }
 ```
 
-`200` — sudah pernah diproses (`km_donation_id` ATAU `ref` sudah ada):
+`200` — donasi yang sama sudah pernah diproses (`km_donation_id` DAN `ref` sama):
 
 ```json
 { "already_processed": true, "km_donation_id": 123, "penerimaan_id": 45 }
@@ -176,7 +179,8 @@ dikosongkan dan respons memuat `"name_matched": false`.
 
 `202` organisasi belum dipetakan (lihat Pencocokan vihara) · `401` token
 salah · `422` validasi gagal (tanpa ULID & kode tak dikenal, kategori bukan
-`dana_*`, amount ≤ 0, periode akuntansi sudah tutup buku).
+`dana_*`, amount ≤ 0, periode akuntansi sudah tutup buku; `ref` sudah dipakai
+donasi lain, atau `km_donation_id` sudah tercatat dengan `ref` lain).
 
 ### Efek di Vihara Finance
 
@@ -287,7 +291,7 @@ tujuannya itu.
 
 (`komisi_pembayaran_id` null kalau komisi 0; `journal_entry_id` null kalau net 0.)
 
-`200` — `ref` sudah pernah diproses:
+`200` — `ref` sudah pernah diproses dengan `km_donation_ids` yang sama (urutan bebas):
 
 ```json
 {
@@ -298,7 +302,8 @@ tujuannya itu.
 }
 ```
 
-`202` organisasi belum dipetakan · `401` token salah · `422` validasi gagal.
+`202` organisasi belum dipetakan · `401` token salah · `422` validasi gagal
+(termasuk `ref` yang sudah dipakai settlement lain dengan donasi berbeda).
 
 ### Contoh curl
 

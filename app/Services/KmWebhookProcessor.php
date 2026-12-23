@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Models\Entity;
 use App\Models\KmDonation;
+use App\Models\KmPendingEvent;
 use App\Models\KmSettlement;
 use App\Models\Penerimaan;
 use App\Models\Vihara;
@@ -11,6 +12,7 @@ use App\Models\ViharaBankAccount;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 
 /**
  * Memproses webhook KM yang sudah divalidasi untuk organisasi yang sudah
@@ -29,38 +31,117 @@ class KmWebhookProcessor
      */
     public const FIELD_REKENING = 'settlement.bank_account_number';
 
-    /** Donasi sudah pernah diproses → body "already_processed", selain itu null. */
-    public static function alreadyDonation(array $data): ?array
+    /**
+     * Donasi ini sudah pernah dicatat? null = belum. Kiriman ulang (nomor DAN
+     * kode sama) → 200 "already_processed". Hanya salah satunya yang sama =
+     * donasi lain yang kebetulan memakai kode/nomor itu (mis. data KM diulang
+     * dari awal) → 422, supaya tidak dianggap terkirim padahal tidak tercatat.
+     *
+     * @return array{0: int, 1: array}|null
+     */
+    public static function donasiTercatat(array $data): ?array
     {
-        $existing = KmDonation::query()
+        $tercatat = KmDonation::query()
             ->where('km_donation_id', $data['km_donation_id'])
             ->orWhere('ref', $data['ref'])
-            ->first();
+            ->get();
+        if ($tercatat->isEmpty()) {
+            return null;
+        }
 
-        return $existing ? [
-            'already_processed' => true,
-            'km_donation_id' => (int) $existing->km_donation_id,
-            'penerimaan_id' => $existing->penerimaan_id,
-        ] : null;
+        foreach ($tercatat as $d) {
+            if ((int) $d->km_donation_id === (int) $data['km_donation_id'] && $d->ref === $data['ref']) {
+                return [200, [
+                    'already_processed' => true,
+                    'km_donation_id' => (int) $d->km_donation_id,
+                    'penerimaan_id' => $d->penerimaan_id,
+                ]];
+            }
+        }
+
+        $kodeSama = $tercatat->firstWhere('ref', $data['ref']);
+
+        return $kodeSama !== null
+            ? self::kodeDonasiBentrok($data, (int) $kodeSama->km_donation_id)
+            : self::bentrok('donation.km_donation_id', "Donasi KM nomor {$data['km_donation_id']} sudah tercatat dengan kode "
+                . "{$tercatat->first()->ref}, bukan {$data['ref']}. Donasi ini tidak dicatat; periksa datanya di Finance KM.");
     }
 
-    public static function alreadySettlement(array $data): ?array
+    /**
+     * Settlement (group) ini sudah pernah dicatat? null = belum. Kode sama
+     * dengan donasi yang sama → 200; donasinya lain → group lain → 422.
+     *
+     * @return array{0: int, 1: array}|null
+     */
+    public static function settlementTercatat(array $data): ?array
     {
         $existing = KmSettlement::where('ref', $data['ref'])->first();
+        if ($existing === null) {
+            return null;
+        }
+        if (! self::donasiSama($existing->donations()->pluck('km_donation_id')->all(), $data['km_donation_ids'])) {
+            return self::kodeSettlementBentrok($data);
+        }
 
-        return $existing ? [
+        return [200, [
             'already_processed' => true,
             'settlement_id' => $existing->id,
             'journal_entry_id' => $existing->journal_entry_id,
             'komisi_pembayaran_id' => $existing->komisi_pembayaran_id,
-        ] : null;
+        ]];
+    }
+
+    /**
+     * Event berkode sama yang masih ditahan ternyata donasi/group lain?
+     * null = memang kiriman ulang event itu.
+     *
+     * @return array{0: int, 1: array}|null
+     */
+    public static function bentrokDenganTertahan(KmPendingEvent $held, array $data): ?array
+    {
+        if ($held->event_type === KmPendingEvent::TYPE_SETTLEMENT) {
+            return self::donasiSama($held->payload['km_donation_ids'] ?? [], $data['km_donation_ids'])
+                ? null : self::kodeSettlementBentrok($data);
+        }
+        $nomor = (int) ($held->payload['km_donation_id'] ?? 0);
+
+        return $nomor === (int) $data['km_donation_id'] ? null : self::kodeDonasiBentrok($data, $nomor);
+    }
+
+    private static function donasiSama(array $a, array $b): bool
+    {
+        $rapi = fn (array $ids) => collect($ids)->map(fn ($v) => (int) $v)->unique()->sort()->values()->all();
+
+        return $rapi($a) === $rapi($b);
+    }
+
+    /** @return array{0: int, 1: array} */
+    private static function kodeDonasiBentrok(array $data, int $nomorLama): array
+    {
+        return self::bentrok('donation.ref', "Kode {$data['ref']} sudah dipakai donasi KM lain (nomor {$nomorLama}). "
+            . "Donasi nomor {$data['km_donation_id']} tidak dicatat; periksa kodenya di Finance KM.");
+    }
+
+    /** @return array{0: int, 1: array} */
+    private static function kodeSettlementBentrok(array $data): array
+    {
+        return self::bentrok('settlement.ref', "Kode group {$data['ref']} sudah dipakai settlement lain dengan donasi yang berbeda. "
+            . 'Settlement ini tidak dicatat; periksa kodenya di Finance KM.');
+    }
+
+    /** @return array{0: int, 1: array} */
+    private static function bentrok(string $field, string $pesan): array
+    {
+        Log::warning("KM webhook ditolak: {$pesan}");
+
+        return self::unprocessable($field, $pesan);
     }
 
     /** @return array{0: int, 1: array} */
     public static function donation(array $data, Vihara $vihara): array
     {
-        if ($done = self::alreadyDonation($data)) {
-            return [200, $done];
+        if ($tercatat = self::donasiTercatat($data)) {
+            return $tercatat;
         }
 
         // Jurnal & penerimaan masuk buku yayasan milik organisasi itu.
@@ -151,8 +232,8 @@ class KmWebhookProcessor
     /** @return array{0: int, 1: array} */
     public static function settlement(array $data, Vihara $vihara): array
     {
-        if ($done = self::alreadySettlement($data)) {
-            return [200, $done];
+        if ($tercatat = self::settlementTercatat($data)) {
+            return $tercatat;
         }
 
         $ids = array_values(array_unique(array_map('intval', $data['km_donation_ids'])));

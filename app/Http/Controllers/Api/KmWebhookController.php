@@ -41,7 +41,8 @@ use Illuminate\Validation\Rule;
  * yang pernah ditolak tetap ditahan dan muncul lagi di panel, supaya tidak
  * ada uang masuk yang hilang diam-diam.
  *
- * Keduanya idempotent (unique km_donation_id / ref) — retry aman.
+ * Keduanya idempotent (unique km_donation_id / ref) — retry aman. Kode yang
+ * sudah dipakai donasi/group LAIN ditolak 422, bukan dianggap kiriman ulang.
  * Dokumen kontrak: docs/km-webhook-spec.md.
  */
 class KmWebhookController extends Controller
@@ -68,9 +69,9 @@ class KmWebhookController extends Controller
             'donation.paid_at' => ['required', 'date'],
         ])['donation'];
 
-        // Idempotensi: km_donation_id / ref sudah pernah diproses → 200.
-        if ($done = KmWebhookProcessor::alreadyDonation($data)) {
-            return response()->json($done);
+        // Idempotensi: donasi yang sama → 200; kodenya dipakai donasi lain → 422.
+        if ($tercatat = KmWebhookProcessor::donasiTercatat($data)) {
+            return response()->json($tercatat[1], $tercatat[0]);
         }
 
         return $this->route(KmPendingEvent::TYPE_DONATION_PAID, $data, (float) $data['amount'], 'donation.vihara_code',
@@ -94,9 +95,9 @@ class KmWebhookController extends Controller
             'settlement.km_donation_ids.*' => ['integer', 'min:1'],
         ])['settlement'];
 
-        // Idempotensi by ref.
-        if ($done = KmWebhookProcessor::alreadySettlement($data)) {
-            return response()->json($done);
+        // Idempotensi: group yang sama → 200; kodenya dipakai group lain → 422.
+        if ($tercatat = KmWebhookProcessor::settlementTercatat($data)) {
+            return response()->json($tercatat[1], $tercatat[0]);
         }
 
         return $this->route(KmPendingEvent::TYPE_SETTLEMENT, $data, (float) $data['net'], 'settlement.vihara_code',
@@ -169,7 +170,7 @@ class KmWebhookController extends Controller
             // Event yang sama sudah ditahan (KM mengirim ulang) → jawab sama.
             $held = KmPendingEvent::query()->where('event_type', $type)->where('ref', $data['ref'])->first();
             if ($held) {
-                return $this->heldResponse($held, true);
+                return $this->sudahDitahan($held, $data);
             }
 
             $resolved = KmViharaResolver::resolve($ulid, $data['vihara_code'] ?? null, $data['vihara_name'] ?? null);
@@ -222,7 +223,7 @@ class KmWebhookController extends Controller
         } catch (UniqueConstraintViolationException) {
             $existing = KmPendingEvent::query()->where('event_type', $type)->where('ref', $data['ref'])->firstOrFail();
 
-            return $this->heldResponse($existing, true);
+            return $this->sudahDitahan($existing, $data);
         }
 
         Log::warning($alasan === null
@@ -233,6 +234,16 @@ class KmWebhookController extends Controller
         ]);
 
         return $this->heldResponse($event, false);
+    }
+
+    /** Kode ini sudah ada yang ditahan: kiriman ulang (202) atau donasi/group lain (422). */
+    private function sudahDitahan(KmPendingEvent $held, array $data): JsonResponse
+    {
+        if ($bentrok = KmWebhookProcessor::bentrokDenganTertahan($held, $data)) {
+            return response()->json($bentrok[1], $bentrok[0]);
+        }
+
+        return $this->heldResponse($held, true);
     }
 
     private function heldResponse(KmPendingEvent $event, bool $already): JsonResponse

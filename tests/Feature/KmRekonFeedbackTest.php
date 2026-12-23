@@ -338,4 +338,72 @@ class KmRekonFeedbackTest extends TestCase
         ]]])->assertStatus(409);
         $this->assertSame('menunggu_rekon', $settlement->fresh()->status);
     }
+
+    public function test_donasi_km_tidak_bisa_dibatalkan_dari_daftar_transaksi(): void
+    {
+        Http::fake([self::KM_URL.'/*' => Http::response(['ok' => true])]);
+        [, $runId] = $this->settlementSiapRekon();
+        $lineId = (int) DB::table('bank_statement_lines')->where('reconciliation_run_id', $runId)->value('id');
+        $donasi = KmDonation::where('ref', 'KM-DON-1')->firstOrFail();
+
+        // Sebelum approve (uang masih di KM / ditransfer).
+        $this->postJson("/api/penerimaan/{$donasi->penerimaan_id}/void", ['reason' => 'Coba batalkan'])
+            ->assertStatus(422)->assertJsonFragment(['message' => \App\Services\TransaksiKm::TOLAK_DONASI]);
+        $this->assertEqualsWithDelta(750000, $this->saldoAkun('1160'), 0.001);
+
+        // Sesudah approve: tanpa penolakan, piutang KM jadi minus.
+        $this->postJson("/api/reconciliation/{$runId}/approve", ['pairs' => [['line_id' => $lineId]]])->assertOk();
+        $this->postJson("/api/penerimaan/{$donasi->penerimaan_id}/void", ['reason' => 'Coba batalkan'])->assertStatus(422);
+        $this->assertEqualsWithDelta(0, $this->saldoAkun('1160'), 0.001);
+        $this->assertSame('posted', DB::table('penerimaan')->where('id', $donasi->penerimaan_id)->value('status'));
+    }
+
+    public function test_komisi_km_hanya_bisa_dibatalkan_lewat_rekonsiliasi(): void
+    {
+        Http::fake([self::KM_URL.'/*' => Http::response(['ok' => true])]);
+        [$settlement, $runId] = $this->settlementSiapRekon();
+        $lineId = (int) DB::table('bank_statement_lines')->where('reconciliation_run_id', $runId)->value('id');
+        $this->postJson("/api/reconciliation/{$runId}/approve", ['pairs' => [['line_id' => $lineId]]])->assertOk();
+        $komisi = $settlement->fresh()->komisi_pembayaran_id;
+
+        $this->postJson("/api/pembayaran/{$komisi}/void", ['reason' => 'Coba batalkan'])
+            ->assertStatus(422)->assertJsonFragment(['message' => \App\Services\TransaksiKm::TOLAK_KOMISI]);
+        $this->assertEqualsWithDelta(0, $this->saldoAkun('1160'), 0.001);
+        $this->assertEqualsWithDelta(10000, $this->saldoAkun('7140'), 0.001);
+
+        // Jalur resminya tetap jalan.
+        $this->postJson("/api/reconciliation/{$runId}/batal-approve", ['line_id' => $lineId, 'alasan' => 'Salah pasangan'])->assertOk();
+        $this->assertSame('cancelled', DB::table('pembayaran')->where('id', $komisi)->value('status'));
+        $this->assertEqualsWithDelta(750000, $this->saldoAkun('1160'), 0.001);
+    }
+
+    public function test_daftar_transaksi_menandai_baris_yang_dikelola_km(): void
+    {
+        Http::fake([self::KM_URL.'/*' => Http::response(['ok' => true])]);
+        [$settlement, $runId] = $this->settlementSiapRekon();
+        $lineId = (int) DB::table('bank_statement_lines')->where('reconciliation_run_id', $runId)->value('id');
+        $this->postJson("/api/reconciliation/{$runId}/approve", ['pairs' => [['line_id' => $lineId]]])->assertOk();
+        $manual = $this->penerimaanManual((int) $settlement->vihara_id);
+
+        $baris = collect($this->getJson('/api/transactions?per_page=50')->assertOk()->json('data'));
+
+        $this->assertSame([true, true], $baris->where('source', 'km')->pluck('dikelola_km')->all());
+        $this->assertSame([true], $baris->where('category', 'komisi_platform')->pluck('dikelola_km')->all());
+        $this->assertSame([false], $baris->where('tipe', 'Penerimaan')->where('id', $manual)->pluck('dikelola_km')->all());
+
+        // Transaksi yang dicatat sendiri tetap bisa dibatalkan.
+        $this->postJson("/api/penerimaan/{$manual}/void", ['reason' => 'Salah ketik'])->assertOk();
+    }
+
+    /** Kotak dana tunai yang dicatat langsung oleh admin (bukan lewat KM). */
+    private function penerimaanManual(int $viharaId): int
+    {
+        $id = (int) $this->postJson('/api/penerimaan', [
+            'date' => '2026-07-16', 'method' => 'tunai', 'category' => 'dana_operasional',
+            'name' => 'Dana Amisa Puja dan Puja dana', 'amount' => 50000, 'vihara_id' => $viharaId,
+        ])->assertStatus(201)->json('id');
+        $this->postJson("/api/penerimaan/{$id}/post")->assertOk();
+
+        return $id;
+    }
 }

@@ -8,6 +8,7 @@ use App\Models\JournalEntry;
 use App\Models\JournalLine;
 use App\Models\Penerimaan;
 use App\Services\PeriodLockService;
+use App\Services\TransaksiKm;
 use App\Services\ViharaScopeService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -446,6 +447,7 @@ class PenerimaanController extends Controller
             'reason.min' => 'Alasan pembatalan terlalu singkat.',
         ]);
 
+        TransaksiKm::tolakPembatalan($penerimaan);
         VoidService::void($penerimaan, $request->user(), $data['reason'], 'Penerimaan');
 
         return response()->json($penerimaan->fresh());

@@ -70,6 +70,16 @@ class TransactionController extends Controller
                 ->get(['penerimaan_id', 'status', 'name', 'program_group_id'])
                 ->keyBy('penerimaan_id');
         $kmStatus = $kmRows->map(fn ($d) => $d->status);
+        // Baris yang pembatalannya hanya lewat rekonsiliasi / Finance KM.
+        // Mode laporan memuat baris lain (kas kecil, jurnal) yang id-nya bisa
+        // sama, jadi hanya baris dokumen asli yang diperiksa.
+        $idDokumen = fn (string $tipe) => collect($paginator->items())
+            ->filter(fn ($row) => $row->tipe === $tipe && in_array($row->source, ['km', 'manual'], true))
+            ->map(fn ($row) => (int) $row->id)->values()->all();
+        $dikelolaKm = [
+            'Penerimaan' => \App\Services\TransaksiKm::penerimaanIds($idDokumen('Penerimaan')),
+            'Pengeluaran' => \App\Services\TransaksiKm::pembayaranIds($idDokumen('Pengeluaran')),
+        ];
 
         $paginator = $paginator
             ->through(fn ($row) => [
@@ -90,6 +100,8 @@ class TransactionController extends Controller
                 // Program KM (kelompok) dan nama sesi aslinya dari KalyanaMitta.
                 'km_program' => $kmRows->get((int) $row->id)?->programGroup?->name,
                 'km_session' => $kmRows->get((int) $row->id)?->name,
+                'dikelola_km' => in_array($row->source, ['km', 'manual'], true)
+                    && in_array((int) $row->id, $dikelolaKm[$row->tipe] ?? [], true),
                 'counterparty' => $row->counterparty,
                 'reference' => $row->reference,
                 'description' => $row->description,

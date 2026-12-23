@@ -90,7 +90,7 @@ class PenerimaanController extends Controller
 
     public function show(Request $request, Penerimaan $penerimaan): JsonResponse
     {
-        ViharaScopeService::guardRecord($request, $penerimaan->vihara_id);
+        ViharaScopeService::guardRecord($request, $penerimaan->vihara_id, $penerimaan->entity_id);
 
         return response()->json(
             $penerimaan->load([
@@ -266,7 +266,7 @@ class PenerimaanController extends Controller
 
     public function post(Request $request, Penerimaan $penerimaan): JsonResponse
     {
-        ViharaScopeService::guardRecord($request, $penerimaan->vihara_id);
+        ViharaScopeService::guardRecord($request, $penerimaan->vihara_id, $penerimaan->entity_id);
 
         if (! in_array($penerimaan->status, ['draft', 'submitted'], true)) {
             return response()->json([
@@ -335,7 +335,7 @@ class PenerimaanController extends Controller
      */
     public function reklasifikasi(Request $request, Penerimaan $penerimaan): JsonResponse
     {
-        ViharaScopeService::guardRecord($request, $penerimaan->vihara_id);
+        ViharaScopeService::guardRecord($request, $penerimaan->vihara_id, $penerimaan->entity_id);
 
         $targets = ['dana_operasional', 'dana_paramita', 'dana_bhikkhu', 'dana_perayaan'];
         $data = $request->validate([
@@ -438,7 +438,7 @@ class PenerimaanController extends Controller
      */
     public function void(Request $request, Penerimaan $penerimaan): JsonResponse
     {
-        ViharaScopeService::guardRecord($request, $penerimaan->vihara_id);
+        ViharaScopeService::guardRecord($request, $penerimaan->vihara_id, $penerimaan->entity_id);
 
         $data = $request->validate([
             'reason' => ['required', 'string', 'min:3', 'max:255'],
@@ -492,7 +492,7 @@ class PenerimaanController extends Controller
     /** PATCH /api/penerimaan/{id} — ubah draft / yang ditolak. */
     public function update(Request $request, Penerimaan $penerimaan): JsonResponse
     {
-        ViharaScopeService::guardRecord($request, $penerimaan->vihara_id);
+        ViharaScopeService::guardRecord($request, $penerimaan->vihara_id, $penerimaan->entity_id);
         $this->guardPemilikDraft($request, $penerimaan, 'penerimaan');
 
         if (! in_array($penerimaan->status, ['draft', 'rejected'], true)) {
@@ -595,7 +595,7 @@ class PenerimaanController extends Controller
         // Draft milik vihara lain bukan urusan pengguna ini. Tanpa ini,
         // siapa pun yang boleh mencatat di viharanya sendiri bisa
         // menghapus draft vihara lain hanya dengan menebak id.
-        ViharaScopeService::guardRecord($request, $penerimaan->vihara_id);
+        ViharaScopeService::guardRecord($request, $penerimaan->vihara_id, $penerimaan->entity_id);
 
         // Pencatat membuang draftnya SENDIRI — lihat alasannya di
         // PembayaranController::destroy (FV-44 poin 5).
@@ -622,7 +622,7 @@ class PenerimaanController extends Controller
         // *.view berlaku lintas vihara: siapa pun yang boleh melihat
         // modulnya bisa mengunduh bukti milik vihara lain hanya dengan
         // menebak id — padahal show() baris yang sama menolak 403.
-        ViharaScopeService::guardRecord($request, $penerimaan->vihara_id);
+        ViharaScopeService::guardRecord($request, $penerimaan->vihara_id, $penerimaan->entity_id);
 
         $request->validate([
             'file' => ['required', 'file', 'max:10240', 'mimes:pdf,jpg,jpeg,png'],
@@ -642,7 +642,7 @@ class PenerimaanController extends Controller
         // *.view berlaku lintas vihara: siapa pun yang boleh melihat
         // modulnya bisa mengunduh bukti milik vihara lain hanya dengan
         // menebak id — padahal show() baris yang sama menolak 403.
-        ViharaScopeService::guardRecord($request, $penerimaan->vihara_id);
+        ViharaScopeService::guardRecord($request, $penerimaan->vihara_id, $penerimaan->entity_id);
 
         if (! $penerimaan->attachment_path || ! Storage::disk('local')->exists($penerimaan->attachment_path)) {
             abort(404, 'Tidak ada lampiran untuk penerimaan ini.');

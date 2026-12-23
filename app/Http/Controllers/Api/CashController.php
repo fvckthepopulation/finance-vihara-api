@@ -174,8 +174,9 @@ class CashController extends Controller
 
     public function reconcile(Request $request, JournalLine $journalLine): JsonResponse
     {
-        // Baris jurnal milik vihara lain tidak boleh direkonsiliasi.
-        ViharaScopeService::guardRecord($request, $journalLine->journalEntry?->vihara_id);
+        // Baris jurnal milik vihara / yayasan lain tidak boleh direkonsiliasi.
+        $jurnal = $journalLine->journalEntry;
+        ViharaScopeService::guardRecord($request, $jurnal?->vihara_id, $jurnal?->entity_id);
 
         $data = $request->validate([
             'reconciled' => ['required', 'boolean'],

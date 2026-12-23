@@ -50,7 +50,7 @@ trait SiklusPersetujuan
      */
     protected function ajukan(Request $request, Model $row, string $label, array $wajib): JsonResponse
     {
-        ViharaScopeService::guardRecord($request, $row->vihara_id);
+        ViharaScopeService::guardRecord($request, $row->vihara_id, $row->entity_id);
         $this->guardPemilikDraft($request, $row, $label);
 
         // Yang DITOLAK juga boleh diajukan lagi — itu memang gunanya
@@ -93,7 +93,7 @@ trait SiklusPersetujuan
     /** Tolak pengajuan, dengan alasan yang wajib diisi. */
     protected function tolak(Request $request, Model $row, string $label): JsonResponse
     {
-        ViharaScopeService::guardRecord($request, $row->vihara_id);
+        ViharaScopeService::guardRecord($request, $row->vihara_id, $row->entity_id);
 
         if ($row->status !== 'submitted') {
             return response()->json([

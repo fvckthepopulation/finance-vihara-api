@@ -187,7 +187,7 @@ class ReconciliationController extends Controller
 
     public function show(Request $request, ReconciliationRun $reconciliation): JsonResponse
     {
-        ViharaScopeService::guardRecord($request, $reconciliation->vihara_id);
+        $this->guardRun($request, $reconciliation);
 
         $lines = $reconciliation->bankLines()->orderBy('date')->orderBy('id')->get();
         $systemRows = BankReconMatchingService::systemRows($reconciliation);
@@ -241,7 +241,7 @@ class ReconciliationController extends Controller
     /** Tambah baris koran manual. */
     public function storeLine(Request $request, ReconciliationRun $reconciliation): JsonResponse
     {
-        ViharaScopeService::guardRecord($request, $reconciliation->vihara_id);
+        $this->guardRun($request, $reconciliation);
         $this->assertInProgress($reconciliation);
 
         $data = $request->validate([
@@ -284,7 +284,7 @@ class ReconciliationController extends Controller
     /** Hapus baris koran (hanya yang belum matched). */
     public function destroyLine(Request $request, ReconciliationRun $reconciliation, BankStatementLine $line): JsonResponse
     {
-        ViharaScopeService::guardRecord($request, $reconciliation->vihara_id);
+        $this->guardRun($request, $reconciliation);
         $this->assertInProgress($reconciliation);
         $this->assertLineInRun($reconciliation, $line);
 
@@ -304,7 +304,7 @@ class ReconciliationController extends Controller
     public function contohKoran(Request $request, ReconciliationRun $reconciliation): StreamedResponse
     {
         abort_unless(ContohRekeningKoran::aktif(), 403, 'Mode latihan tidak aktif di server ini.');
-        ViharaScopeService::guardRecord($request, $reconciliation->vihara_id);
+        $this->guardRun($request, $reconciliation);
         $this->assertInProgress($reconciliation);
         $data = $request->validate([
             'jenis' => ['required', 'in:'.ContohRekeningKoran::COCOK.','.ContohRekeningKoran::TIDAK_COCOK],
@@ -320,7 +320,7 @@ class ReconciliationController extends Controller
     /** Import CSV/XLSX rekening koran (deteksi format dari isi file). */
     public function import(Request $request, ReconciliationRun $reconciliation): JsonResponse
     {
-        ViharaScopeService::guardRecord($request, $reconciliation->vihara_id);
+        $this->guardRun($request, $reconciliation);
         $this->assertInProgress($reconciliation);
 
         $request->validate([
@@ -438,7 +438,7 @@ class ReconciliationController extends Controller
     /** Match manual: baris koran ↔ dokumen sistem. */
     public function match(Request $request, ReconciliationRun $reconciliation): JsonResponse
     {
-        ViharaScopeService::guardRecord($request, $reconciliation->vihara_id);
+        $this->guardRun($request, $reconciliation);
         $this->assertInProgress($reconciliation);
 
         $data = $request->validate([
@@ -505,7 +505,7 @@ class ReconciliationController extends Controller
      */
     public function approve(Request $request, ReconciliationRun $reconciliation): JsonResponse
     {
-        ViharaScopeService::guardRecord($request, $reconciliation->vihara_id);
+        $this->guardRun($request, $reconciliation);
         $this->assertInProgress($reconciliation);
 
         $data = $request->validate([
@@ -551,7 +551,7 @@ class ReconciliationController extends Controller
      */
     public function batalApprove(Request $request, ReconciliationRun $reconciliation): JsonResponse
     {
-        ViharaScopeService::guardRecord($request, $reconciliation->vihara_id);
+        $this->guardRun($request, $reconciliation);
         $this->assertInProgress($reconciliation);
 
         $data = $request->validate([
@@ -573,7 +573,7 @@ class ReconciliationController extends Controller
     /** POST /reconciliation/{id}/tolak-saran — lepas saran otomatis supaya tidak disarankan lagi. */
     public function tolakSaran(Request $request, ReconciliationRun $reconciliation): JsonResponse
     {
-        ViharaScopeService::guardRecord($request, $reconciliation->vihara_id);
+        $this->guardRun($request, $reconciliation);
         $this->assertInProgress($reconciliation);
 
         $data = $request->validate([
@@ -599,7 +599,7 @@ class ReconciliationController extends Controller
 
     public function unmatch(Request $request, ReconciliationRun $reconciliation): JsonResponse
     {
-        ViharaScopeService::guardRecord($request, $reconciliation->vihara_id);
+        $this->guardRun($request, $reconciliation);
         $this->assertInProgress($reconciliation);
 
         $data = $request->validate(['line_id' => ['required', 'integer']]);
@@ -639,7 +639,7 @@ class ReconciliationController extends Controller
         ReconciliationRun $reconciliation,
         BankStatementLine $line,
     ): JsonResponse {
-        ViharaScopeService::guardRecord($request, $reconciliation->vihara_id);
+        $this->guardRun($request, $reconciliation);
         $this->assertInProgress($reconciliation);
         abort_unless($line->reconciliation_run_id === $reconciliation->id, 404);
 
@@ -697,7 +697,7 @@ class ReconciliationController extends Controller
         ReconciliationRun $reconciliation,
         BankStatementLine $line,
     ): JsonResponse {
-        ViharaScopeService::guardRecord($request, $reconciliation->vihara_id);
+        $this->guardRun($request, $reconciliation);
         $this->assertInProgress($reconciliation);
         abort_unless($line->reconciliation_run_id === $reconciliation->id, 404);
 
@@ -726,7 +726,7 @@ class ReconciliationController extends Controller
         ReconciliationRun $reconciliation,
         BankStatementLine $line,
     ): JsonResponse {
-        ViharaScopeService::guardRecord($request, $reconciliation->vihara_id);
+        $this->guardRun($request, $reconciliation);
         $this->assertInProgress($reconciliation);
         $this->assertLineInRun($reconciliation, $line);
 
@@ -779,7 +779,7 @@ class ReconciliationController extends Controller
         ReconciliationRun $reconciliation,
         BankStatementLine $line,
     ): JsonResponse {
-        ViharaScopeService::guardRecord($request, $reconciliation->vihara_id);
+        $this->guardRun($request, $reconciliation);
         $this->assertInProgress($reconciliation);
         $this->assertLineInRun($reconciliation, $line);
 
@@ -855,7 +855,7 @@ class ReconciliationController extends Controller
 
     public function applyMatches(Request $request, ReconciliationRun $reconciliation): JsonResponse
     {
-        ViharaScopeService::guardRecord($request, $reconciliation->vihara_id);
+        $this->guardRun($request, $reconciliation);
         $this->assertInProgress($reconciliation);
 
         return response()->json([
@@ -866,7 +866,7 @@ class ReconciliationController extends Controller
     /** Top-3 kandidat sistem untuk satu baris koran. */
     public function suggestions(Request $request, ReconciliationRun $reconciliation): JsonResponse
     {
-        ViharaScopeService::guardRecord($request, $reconciliation->vihara_id);
+        $this->guardRun($request, $reconciliation);
 
         $data = $request->validate(['line_id' => ['required', 'integer']]);
         $line = $reconciliation->bankLines()->findOrFail($data['line_id']);
@@ -882,7 +882,7 @@ class ReconciliationController extends Controller
      */
     public function complete(Request $request, ReconciliationRun $reconciliation): JsonResponse
     {
-        ViharaScopeService::guardRecord($request, $reconciliation->vihara_id);
+        $this->guardRun($request, $reconciliation);
         $this->assertInProgress($reconciliation);
 
         $data = $request->validate([
@@ -954,7 +954,7 @@ class ReconciliationController extends Controller
 
     public function destroy(Request $request, ReconciliationRun $reconciliation): JsonResponse
     {
-        ViharaScopeService::guardRecord($request, $reconciliation->vihara_id);
+        $this->guardRun($request, $reconciliation);
 
         if ($reconciliation->status !== 'in_progress') {
             return response()->json(['message' => 'Hanya run in_progress yang bisa dihapus.'], 422);
@@ -1141,6 +1141,16 @@ class ReconciliationController extends Controller
     }
 
     // ------------------------------------------------------------------
+
+    /**
+     * Akses satu run, dipakai SEMUA endpoint per run. Run disimpan tanpa
+     * vihara (tingkat yayasan, FV-36), jadi yayasan pemilik rekeningnya wajib
+     * ikut diperiksa — tanpa itu akun yayasan lain lolos lewat id langsung.
+     */
+    private function guardRun(Request $request, ReconciliationRun $run): void
+    {
+        ViharaScopeService::guardRecord($request, $run->vihara_id, $run->bankAccount?->entity_id);
+    }
 
     private function runArray(ReconciliationRun $run): array
     {

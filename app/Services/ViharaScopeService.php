@@ -199,13 +199,20 @@ class ViharaScopeService
         return null;
     }
 
-    /** Guard akses satu record milik vihara tertentu (show/update/delete). */
+    /**
+     * Guard akses satu record (show/update/delete). Untuk record yang
+     * viharanya bisa kosong (tingkat yayasan), $recordEntityId WAJIB dikirim:
+     * bila pemiliknya tidak diketahui, hanya user global yang lolos.
+     */
     public static function guardRecord(Request $request, ?int $recordViharaId, ?int $recordEntityId = null): void
     {
         self::assertCanAccess($request->user(), $recordViharaId);
 
         // Baris tingkat yayasan: pastikan milik yayasan user (FV-62).
-        if ($recordViharaId === null && $recordEntityId !== null) {
+        if ($recordViharaId === null) {
+            if ($recordEntityId === null && ! $request->user()->isGlobalScope()) {
+                abort(403, 'Anda tidak memiliki akses ke data ini.');
+            }
             self::guardEntity($request, $recordEntityId);
         }
     }

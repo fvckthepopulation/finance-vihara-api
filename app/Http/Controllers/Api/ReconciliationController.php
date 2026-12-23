@@ -14,6 +14,7 @@ use App\Services\BankReconMatchingService;
 use App\Services\KmRekonNotifier;
 use App\Services\KmSettlementPosting;
 use App\Services\BankStatementImportService;
+use App\Services\ContohRekeningKoran;
 use App\Services\PeriodLockService;
 use App\Services\RekeningJurnal;
 use App\Services\RekonPosting;
@@ -24,6 +25,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 
 /**
  * Rekonsiliasi — 3 area sesuai mockup:
@@ -294,6 +296,27 @@ class ReconciliationController extends Controller
         return response()->json(['message' => 'deleted']);
     }
 
+    /**
+     * GET .../{id}/contoh-koran?jenis=cocok|tidak_cocok — mode latihan: unduh
+     * contoh rekening koran untuk run ini. Hanya membuat file; tidak ada data
+     * yang berubah sampai file itu diunggah lewat import().
+     */
+    public function contohKoran(Request $request, ReconciliationRun $reconciliation): StreamedResponse
+    {
+        abort_unless(ContohRekeningKoran::aktif(), 403, 'Mode latihan tidak aktif di server ini.');
+        ViharaScopeService::guardRecord($request, $reconciliation->vihara_id);
+        $this->assertInProgress($reconciliation);
+        $data = $request->validate([
+            'jenis' => ['required', 'in:'.ContohRekeningKoran::COCOK.','.ContohRekeningKoran::TIDAK_COCOK],
+        ]);
+
+        $csv = ContohRekeningKoran::csv($reconciliation, $data['jenis']);
+        $nama = 'CONTOH-koran-'.BankStatementImportService::digit($reconciliation->bankAccount?->account_number)
+            .'-'.$reconciliation->period_start->format('Y-m').'-'.str_replace('_', '-', $data['jenis']).'.csv';
+
+        return response()->streamDownload(fn () => print($csv), $nama, ['Content-Type' => 'text/csv']);
+    }
+
     /** Import CSV/XLSX rekening koran (deteksi format dari isi file). */
     public function import(Request $request, ReconciliationRun $reconciliation): JsonResponse
     {
@@ -315,6 +338,12 @@ class ReconciliationController extends Controller
         if ($items === []) {
             return response()->json([
                 'message' => 'Tidak ada baris mutasi yang dikenali dalam file. Pastikan ada baris header (Tanggal/Keterangan/...).',
+            ], 422);
+        }
+
+        if ($baca['contoh'] && ! ContohRekeningKoran::aktif()) {
+            return response()->json([
+                'message' => 'Ini file contoh untuk latihan, bukan rekening koran dari bank. Unggah file yang diunduh dari internet banking.',
             ], 422);
         }
 

@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Models\KmSettlement;
 use App\Services\TransferKm;
 use App\Services\ViharaScopeService;
 use Illuminate\Http\JsonResponse;
@@ -38,5 +39,13 @@ class KmTransferController extends Controller
             ),
             'data' => TransferKm::daftar($data['dari'], $data['sampai'], $viharaIds, $entityId),
         ]);
+    }
+
+    /** GET /api/km-transfers/{settlement}/donations — isi satu group. */
+    public function donations(Request $request, KmSettlement $settlement): JsonResponse
+    {
+        ViharaScopeService::guardRecord($request, $settlement->vihara_id);
+
+        return response()->json(['data' => TransferKm::donasi($settlement->id)]);
     }
 }

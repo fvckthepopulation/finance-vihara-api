@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Models\KmSettlement;
 use App\Models\User;
 use App\Models\Vihara;
+use App\Services\TransferKm;
 use Database\Seeders\BaselineEntityCoaSeeder;
 use Database\Seeders\RbacSeeder;
 use Database\Seeders\TransactionNameSeeder;
@@ -293,5 +294,46 @@ class TransferKmTerlihatTest extends TestCase
         $this->assertSame('0.00', $r['ringkasan']['ditransfer']);
         $this->assertSame('0.00', $r['ringkasan']['di_km']);
         $this->getJson("/api/km-transfers?dari=2026-07-01&sampai=2026-07-31&vihara_id={$vvg}")->assertForbidden();
+    }
+
+    public function test_rincian_donasi_satu_transfer(): void
+    {
+        $this->siapkan();
+        $transfer = $this->getJson('/api/km-transfers?dari=2026-07-01&sampai=2026-07-31')->assertOk()->json('data.0');
+        $s = KmSettlement::where('ref', 'GRP-1')->firstOrFail();
+        $this->assertSame($s->bank_account_id, $transfer['bank_account_id']);
+
+        // Donasi 3 masih di KM: tidak boleh ikut.
+        $isi = $this->getJson("/api/km-transfers/{$s->id}/donations")->assertOk()->json('data');
+        $this->assertSame(['KM-DON-1', 'KM-DON-2'], array_column($isi, 'ref'));
+        $this->assertSame(['500000.00', '250000.00'], array_column($isi, 'jumlah'));
+        $this->assertSame('2026-07-15', $isi[0]['tanggal']);
+        $this->assertSame('Puja Bakti', $isi[0]['program']);
+        $this->assertSame($transfer['gross'], TransferKm::fmt(array_sum(array_column($isi, 'jumlah'))));
+
+        // Tetap sama setelah di-Approve.
+        $this->approve();
+        $this->assertSame($isi, $this->getJson("/api/km-transfers/{$s->id}/donations")->json('data'));
+    }
+
+    public function test_rincian_transfer_organisasi_lain_ditolak(): void
+    {
+        $this->siapkan();
+        $id = KmSettlement::where('ref', 'GRP-1')->value('id');
+
+        $this->sebagai('bendahara@vvg.test');
+        $this->getJson("/api/km-transfers/{$id}/donations")->assertOk()->assertJsonCount(2, 'data');
+
+        $this->sebagai('bendahara@vbm.test');
+        $this->getJson("/api/km-transfers/{$id}/donations")->assertForbidden();
+    }
+
+    public function test_membuat_rekonsiliasi_yang_sudah_ada_menyebut_statusnya(): void
+    {
+        $this->siapkan();
+        $this->postJson('/api/reconciliation', [
+            'bank_account_id' => KmSettlement::where('ref', 'GRP-1')->value('bank_account_id'),
+            'period_month' => '2026-07',
+        ])->assertStatus(422)->assertJson(['run_id' => $this->runId, 'run_status' => 'in_progress']);
     }
 }

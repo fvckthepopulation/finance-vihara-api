@@ -213,6 +213,7 @@ Route::middleware(['auth:sanctum', 'user.aktif'])->group(function () {
     Route::delete('/reconciliation/{reconciliation}/lines/{line}/setoran-tunai', [ReconciliationController::class, 'batalkanSetoranTunai'])->middleware('can:reconcile.match');
     Route::post('/reconciliation/{reconciliation}/lines/{line}/penyesuaian', [ReconciliationController::class, 'tandaiPenyesuaian'])->middleware('can:reconcile.match');
     Route::delete('/reconciliation/{reconciliation}/lines/{line}/penyesuaian', [ReconciliationController::class, 'batalkanPenyesuaian'])->middleware('can:reconcile.match');
+    Route::get('/reconciliation/{reconciliation}/contoh-koran', [ReconciliationController::class, 'contohKoran'])->middleware('can:reconcile.import');
     Route::post('/reconciliation/{reconciliation}/import', [ReconciliationController::class, 'import'])->middleware('can:reconcile.import');
     Route::post('/reconciliation/{reconciliation}/match', [ReconciliationController::class, 'match'])->middleware('can:reconcile.match');
     Route::post('/reconciliation/{reconciliation}/unmatch', [ReconciliationController::class, 'unmatch'])->middleware('can:reconcile.match');

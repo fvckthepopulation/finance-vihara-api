@@ -131,6 +131,7 @@ class AuthController extends Controller
                 // Mode yayasan tunggal: UI menyembunyikan pemilih vihara
                 // dan menu konsolidasi.
                 'single_entity_mode' => (bool) config('app.single_entity_mode'),
+                'mode_latihan' => \App\Services\ContohRekeningKoran::aktif(),
             ],
         ];
     }

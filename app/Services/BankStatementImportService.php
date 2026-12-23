@@ -38,7 +38,7 @@ class BankStatementImportService
 
     /**
      * @return array{items: array<int, array{date:string, description:string, masuk:float, keluar:float, saldo:?float}>,
-     *               saldo_awal: ?float, saldo_akhir: ?float, rekening: ?string}
+     *               saldo_awal: ?float, saldo_akhir: ?float, rekening: ?string, contoh: bool}
      */
     public static function baca(UploadedFile $file): array
     {
@@ -177,6 +177,7 @@ class BankStatementImportService
         $saldoAwal = null;
         $saldoAkhir = null;
         $rekening = null;
+        $contoh = false; // file buatan mode latihan (ContohRekeningKoran)
 
         foreach ($rows as $cells) {
             if (! is_array($cells)) {
@@ -184,6 +185,8 @@ class BankStatementImportService
             }
             $cells = array_values($cells);
             $teks = trim(implode(' ', array_map(fn ($c) => trim((string) $c), $cells)));
+
+            $contoh = $contoh || str_contains($teks, ContohRekeningKoran::PENANDA);
 
             if ($map === null) {
                 $map = self::detectHeader($cells);
@@ -248,7 +251,7 @@ class BankStatementImportService
             $items = array_reverse($items);
         }
 
-        return ['items' => $items, 'saldo_awal' => $saldoAwal, 'saldo_akhir' => $saldoAkhir, 'rekening' => $rekening];
+        return ['items' => $items, 'saldo_awal' => $saldoAwal, 'saldo_akhir' => $saldoAkhir, 'rekening' => $rekening, 'contoh' => $contoh];
     }
 
     /** "No. Rekening : 0611234567" / "Account No: 1570-0122-5555-4" → digit nomor rekening. */

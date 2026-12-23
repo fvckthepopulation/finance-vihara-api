@@ -78,6 +78,19 @@ return [
 
     'single_entity_mode' => env('SINGLE_ENTITY_MODE', false),
 
+    /*
+    |----------------------------------------------------------------------
+    | Mode Latihan
+    |----------------------------------------------------------------------
+    |
+    | true = halaman Rekonsiliasi menawarkan contoh rekening koran untuk
+    | berlatih. Jangan dinyalakan di server yang memuat data sungguhan:
+    | bawaannya mati, dan saat mati file contoh juga ditolak bila diunggah.
+    |
+    */
+
+    'mode_latihan' => (bool) env('MODE_LATIHAN', false),
+
     'timezone' => env('APP_TIMEZONE', 'Asia/Jakarta'),
 
     /*

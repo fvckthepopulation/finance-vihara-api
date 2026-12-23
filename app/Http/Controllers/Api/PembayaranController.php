@@ -56,7 +56,7 @@ class PembayaranController extends Controller
 
     public function show(Request $request, Pembayaran $pembayaran): JsonResponse
     {
-        ViharaScopeService::guardRecord($request, $pembayaran->vihara_id);
+        ViharaScopeService::guardRecord($request, $pembayaran->vihara_id, $pembayaran->entity_id);
 
         return response()->json(
             $pembayaran->load([
@@ -282,7 +282,7 @@ class PembayaranController extends Controller
 
     public function post(Request $request, Pembayaran $pembayaran): JsonResponse
     {
-        ViharaScopeService::guardRecord($request, $pembayaran->vihara_id);
+        ViharaScopeService::guardRecord($request, $pembayaran->vihara_id, $pembayaran->entity_id);
 
         // Dua jalur sah menuju posted: lewat antrean (submitted), atau
         // langsung dari draft oleh pengguna yang memang berhak menyetujui —
@@ -363,7 +363,7 @@ class PembayaranController extends Controller
      */
     public function void(Request $request, Pembayaran $pembayaran): JsonResponse
     {
-        ViharaScopeService::guardRecord($request, $pembayaran->vihara_id);
+        ViharaScopeService::guardRecord($request, $pembayaran->vihara_id, $pembayaran->entity_id);
 
         $data = $request->validate([
             'reason' => ['required', 'string', 'min:3', 'max:255'],
@@ -423,7 +423,7 @@ class PembayaranController extends Controller
      */
     public function update(Request $request, Pembayaran $pembayaran): JsonResponse
     {
-        ViharaScopeService::guardRecord($request, $pembayaran->vihara_id);
+        ViharaScopeService::guardRecord($request, $pembayaran->vihara_id, $pembayaran->entity_id);
         $this->guardPemilikDraft($request, $pembayaran, 'pengeluaran');
 
         if (! in_array($pembayaran->status, ['draft', 'rejected'], true)) {
@@ -525,7 +525,7 @@ class PembayaranController extends Controller
         // Draft milik vihara lain bukan urusan pengguna ini. Tanpa ini,
         // siapa pun yang boleh mencatat di viharanya sendiri bisa
         // menghapus draft vihara lain hanya dengan menebak id.
-        ViharaScopeService::guardRecord($request, $pembayaran->vihara_id);
+        ViharaScopeService::guardRecord($request, $pembayaran->vihara_id, $pembayaran->entity_id);
 
         // Pencatat membuang draftnya SENDIRI. Approver tidak menghapus draft
         // orang lain: yang sudah diajukan ditolak lewat /reject supaya
@@ -554,7 +554,7 @@ class PembayaranController extends Controller
         // *.view berlaku lintas vihara: siapa pun yang boleh melihat
         // modulnya bisa mengunduh bukti milik vihara lain hanya dengan
         // menebak id — padahal show() baris yang sama menolak 403.
-        ViharaScopeService::guardRecord($request, $pembayaran->vihara_id);
+        ViharaScopeService::guardRecord($request, $pembayaran->vihara_id, $pembayaran->entity_id);
 
         $request->validate([
             'file' => ['required', 'file', 'max:10240', 'mimes:pdf,jpg,jpeg,png'],
@@ -574,7 +574,7 @@ class PembayaranController extends Controller
         // *.view berlaku lintas vihara: siapa pun yang boleh melihat
         // modulnya bisa mengunduh bukti milik vihara lain hanya dengan
         // menebak id — padahal show() baris yang sama menolak 403.
-        ViharaScopeService::guardRecord($request, $pembayaran->vihara_id);
+        ViharaScopeService::guardRecord($request, $pembayaran->vihara_id, $pembayaran->entity_id);
 
         if (! $pembayaran->attachment_path || ! Storage::disk('local')->exists($pembayaran->attachment_path)) {
             abort(404, 'Tidak ada lampiran untuk pembayaran ini.');

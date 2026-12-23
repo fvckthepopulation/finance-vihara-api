@@ -259,7 +259,7 @@ class PettyCashController extends Controller
      */
     public function update(Request $request, PettyCashMovement $pettyCashMovement): JsonResponse
     {
-        ViharaScopeService::guardRecord($request, $pettyCashMovement->vihara_id);
+        ViharaScopeService::guardRecord($request, $pettyCashMovement->vihara_id, $pettyCashMovement->entity_id);
         if ($pettyCashMovement->status !== 'draft') {
             return response()->json(['message' => 'Hanya mutasi draft yang bisa diubah.'], 422);
         }
@@ -402,9 +402,7 @@ class PettyCashController extends Controller
 
     public function show(Request $request, PettyCashMovement $pettyCashMovement): JsonResponse
     {
-        if ($pettyCashMovement->vihara_id !== null) {
-            ViharaScopeService::guardRecord($request, $pettyCashMovement->vihara_id);
-        }
+        ViharaScopeService::guardRecord($request, $pettyCashMovement->vihara_id, $pettyCashMovement->entity_id);
 
         return response()->json($this->muat($pettyCashMovement));
     }
@@ -413,7 +411,7 @@ class PettyCashController extends Controller
     {
         // Persetujuan mengikuti jangkauan vihara penyetuju, sama dengan modul
         // lain - izin petty_cash.approve saja tidak cukup untuk vihara lain.
-        ViharaScopeService::guardRecord($request, $pettyCashMovement->vihara_id);
+        ViharaScopeService::guardRecord($request, $pettyCashMovement->vihara_id, $pettyCashMovement->entity_id);
         if ($pettyCashMovement->status !== 'draft') {
             return response()->json(['message' => 'Mutasi tidak dalam status draft.'], 422);
         }
@@ -435,7 +433,7 @@ class PettyCashController extends Controller
      */
     public function void(Request $request, PettyCashMovement $pettyCashMovement): JsonResponse
     {
-        ViharaScopeService::guardRecord($request, $pettyCashMovement->vihara_id);
+        ViharaScopeService::guardRecord($request, $pettyCashMovement->vihara_id, $pettyCashMovement->entity_id);
 
         $data = $request->validate([
             'reason' => ['required', 'string', 'min:3', 'max:255'],
@@ -454,7 +452,7 @@ class PettyCashController extends Controller
         // Draft milik vihara lain bukan urusan pengguna ini. Tanpa ini,
         // siapa pun yang boleh mencatat di viharanya sendiri bisa
         // menghapus draft vihara lain hanya dengan menebak id.
-        ViharaScopeService::guardRecord($request, $pettyCashMovement->vihara_id);
+        ViharaScopeService::guardRecord($request, $pettyCashMovement->vihara_id, $pettyCashMovement->entity_id);
 
         if ($pettyCashMovement->status !== 'draft') {
             return response()->json(['message' => 'Hanya movement draft yang bisa dihapus.'], 422);
@@ -474,7 +472,7 @@ class PettyCashController extends Controller
         // *.view berlaku lintas vihara: siapa pun yang boleh melihat
         // modulnya bisa mengunduh bukti milik vihara lain hanya dengan
         // menebak id — padahal show() baris yang sama menolak 403.
-        ViharaScopeService::guardRecord($request, $pettyCashMovement->vihara_id);
+        ViharaScopeService::guardRecord($request, $pettyCashMovement->vihara_id, $pettyCashMovement->entity_id);
 
         // Lampiran hanya bisa dipasang/diganti selama draft (FV-83): mutasi
         // terposting sudah jadi bukti pembukuan dan tidak boleh berubah.
@@ -504,7 +502,7 @@ class PettyCashController extends Controller
         // *.view berlaku lintas vihara: siapa pun yang boleh melihat
         // modulnya bisa mengunduh bukti milik vihara lain hanya dengan
         // menebak id — padahal show() baris yang sama menolak 403.
-        ViharaScopeService::guardRecord($request, $pettyCashMovement->vihara_id);
+        ViharaScopeService::guardRecord($request, $pettyCashMovement->vihara_id, $pettyCashMovement->entity_id);
 
         if (! $pettyCashMovement->attachment_path || ! Storage::disk('local')->exists($pettyCashMovement->attachment_path)) {
             abort(404, 'Tidak ada nota untuk movement ini.');

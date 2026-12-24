@@ -351,6 +351,90 @@ class KmWebhookTest extends TestCase
     // Validasi 422
     // ------------------------------------------------------------------
 
+    /** Kode sama tetapi donasinya lain (data KM diulang): ditolak jelas, tidak hilang diam-diam. */
+    public function test_kode_donasi_yang_dipakai_donasi_lain_ditolak(): void
+    {
+        $kirim = fn (array $o = []) => $this->postJson('/api/webhooks/km/donations/paid', $this->donationPayload($o), $this->headers());
+        $kirim()->assertStatus(201);
+
+        $pesan = $kirim(['km_donation_id' => 999, 'amount' => 75000])
+            ->assertStatus(422)->assertJsonValidationErrors('donation.ref')
+            ->assertJsonMissingPath('already_processed')->json('message');
+        $this->assertStringContainsString('KM-DON-26071501', $pesan);
+        $this->assertStringContainsString('123', $pesan);
+
+        // Nomor donasi sama tetapi kodenya lain juga bukan kiriman ulang.
+        $kirim(['ref' => 'KM-DON-BARU'])
+            ->assertStatus(422)->assertJsonValidationErrors('donation.km_donation_id');
+
+        // Nomor milik donasi A, kode milik donasi B.
+        $kirim(['km_donation_id' => 124, 'ref' => 'KM-DON-26071502'])->assertStatus(201);
+        $kirim(['ref' => 'KM-DON-26071502'])->assertStatus(422);
+
+        $this->assertSame(2, KmDonation::count());
+        $this->assertSame(2, Penerimaan::count());
+        $kirim()->assertStatus(200)->assertJson(['already_processed' => true, 'km_donation_id' => 123]);
+    }
+
+    public function test_kode_settlement_yang_dipakai_group_lain_ditolak(): void
+    {
+        foreach ([123, 124, 125] as $id) {
+            $this->postJson('/api/webhooks/km/donations/paid', $this->donationPayload([
+                'km_donation_id' => $id, 'ref' => "KM-DON-$id",
+            ]), $this->headers())->assertStatus(201);
+        }
+        $kirim = fn (array $ids) => $this->postJson('/api/webhooks/km/settlements', ['settlement' => [
+            'ref' => 'GRP-26120003', 'vihara_code' => 'VVG', 'bank_account_number' => '6280-3488-88',
+            'gross' => 500000 * count($ids), 'komisi' => 5000, 'net' => 500000 * count($ids) - 5000,
+            'settled_at' => '2026-07-15T17:00:00+07:00', 'km_donation_ids' => $ids,
+        ]], $this->headers());
+        $kirim([123, 124])->assertStatus(201);
+
+        $pesan = $kirim([125])->assertStatus(422)->assertJsonValidationErrors('settlement.ref')->json('message');
+        $this->assertStringContainsString('GRP-26120003', $pesan);
+        $this->assertSame(1, KmSettlement::count());
+        $this->assertSame('paid', KmDonation::where('km_donation_id', 125)->value('status'));
+
+        // Kiriman ulang group yang sama tetap aman, apa pun urutan donasinya.
+        $kirim([124, 123])->assertStatus(200)->assertJson(['already_processed' => true]);
+    }
+
+    /** Event yang ditahan: kode sama dengan isi lain bukan kiriman ulang. */
+    public function test_kode_bentrok_dengan_event_yang_ditahan_ditolak(): void
+    {
+        $org = ['vihara_ulid' => self::ULID_B, 'vihara_code' => 'V-002', 'vihara_name' => 'Vihāra Dhammacakkhu'];
+        $donasi = fn (array $o = []) => $this->postJson('/api/webhooks/km/donations/paid', $this->donationPayload($o + $org), $this->headers());
+        $group = fn (array $o = []) => $this->postJson('/api/webhooks/km/settlements', $this->settlementPayload($o), $this->headers());
+        $donasi()->assertStatus(202);
+        $group()->assertStatus(202);
+
+        $donasi(['km_donation_id' => 999])->assertStatus(422)->assertJsonValidationErrors('donation.ref');
+        $group(['km_donation_ids' => [999]])->assertStatus(422)->assertJsonValidationErrors('settlement.ref');
+
+        $this->assertSame(2, KmPendingEvent::count());
+        $this->assertSame(123, KmPendingEvent::where('event_type', KmPendingEvent::TYPE_DONATION_PAID)->firstOrFail()->payload['km_donation_id']);
+        $donasi()->assertStatus(202)->assertJson(['already_pending' => true]);
+        $group()->assertStatus(202)->assertJson(['already_pending' => true]);
+    }
+
+    /** Kode keburu dipakai donasi lain selama ditahan: gagal dengan alasan, bukan "diproses". */
+    public function test_event_ditahan_yang_kodenya_keburu_dipakai_menjadi_gagal(): void
+    {
+        $this->postJson('/api/webhooks/km/donations/paid', $this->donationPayload([
+            'vihara_ulid' => self::ULID_B, 'vihara_code' => 'V-002', 'vihara_name' => 'Vihāra Dhammacakkhu',
+        ]), $this->headers())->assertStatus(202);
+        $this->postJson('/api/webhooks/km/donations/paid', $this->donationPayload(['km_donation_id' => 999]), $this->headers())
+            ->assertStatus(201);
+
+        $this->loginAdmin();
+        $this->postJson('/api/km-pending/' . self::ULID_B . '/map', ['vihara_id' => Vihara::where('code', 'VBM')->value('id')])
+            ->assertOk()->assertJson(['processed' => 0, 'failed' => 1]);
+        $event = KmPendingEvent::firstOrFail();
+        $this->assertSame('gagal', $event->status);
+        $this->assertStringContainsString('KM-DON-26071501', $event->last_error);
+        $this->assertSame(1, KmDonation::count());
+    }
+
     public function test_donation_with_unknown_vihara_is_rejected(): void
     {
         $this->postJson('/api/webhooks/km/donations/paid', $this->donationPayload([

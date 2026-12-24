@@ -15,7 +15,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * rekonsiliasi vihara) → settled (transfernya cocok di rekening koran).
  */
 #[Fillable([
-    'km_donation_id', 'ref', 'vihara_id', 'category', 'name', 'program_group_id', 'donor_name', 'donor_phone',
+    'km_donation_id', 'ref', 'vihara_id', 'category', 'kategori_km', 'name', 'program_group_id', 'donor_name', 'donor_phone',
     'amount', 'komisi', 'status', 'paid_at', 'settled_at', 'settlement_id', 'penerimaan_id',
 ])]
 class KmDonation extends Model

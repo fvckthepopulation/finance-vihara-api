@@ -337,6 +337,12 @@ Route::middleware(['auth:sanctum', 'user.aktif'])->group(function () {
         Route::get('/km-programs', [KmProgramController::class, 'index']);
         Route::get('/km-programs/{group}/donations', [KmProgramController::class, 'donations'])->whereNumber('group');
     });
+    // Kategori dana per program berlaku per organisasi. Memindahkan donasi
+    // membuat jurnal, jadi izinnya sama dengan membuat jurnal.
+    Route::middleware(['can:penerimaan.view', 'can:journal.create'])->group(function () {
+        Route::get('/km-programs/{group}/kategori', [KmProgramController::class, 'kategori']);
+        Route::put('/km-programs/{group}/kategori', [KmProgramController::class, 'aturKategori']);
+    });
     // Kelompok berlaku untuk semua organisasi → khusus operator.
     Route::middleware('can:km.map')->group(function () {
         Route::patch('/km-programs/{group}', [KmProgramController::class, 'update']);

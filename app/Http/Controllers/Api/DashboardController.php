@@ -8,6 +8,7 @@ use App\Models\Pembayaran;
 use App\Models\Penerimaan;
 use App\Models\PettyCashMovement;
 use App\Models\TransactionCategory;
+use App\Services\KategoriProgram;
 use App\Services\TransferKm;
 use App\Services\ViharaScopeService;
 use Carbon\CarbonImmutable;
@@ -58,7 +59,8 @@ class DashboardController extends Controller
      * Jumlah jurnal, dengan pembalik dihitung −1 supaya transaksi yang
      * dibatalkan tidak ikut terhitung (sama seperti nominalnya).
      */
-    private const JUMLAH_JURNAL = "COUNT(DISTINCT je.id) FILTER (WHERE COALESCE(je.reference_type, '') NOT LIKE '%void')"
+    private const JUMLAH_JURNAL = "COUNT(DISTINCT je.id) FILTER (WHERE COALESCE(je.reference_type, '') NOT LIKE '%void'"
+        . " AND COALESCE(je.reference_type, '') <> '".KategoriProgram::REFERENSI."')"
         . " - COUNT(DISTINCT je.id) FILTER (WHERE je.reference_type LIKE '%void')";
 
     public function summary(Request $request): JsonResponse
@@ -201,7 +203,7 @@ class DashboardController extends Controller
         // membedakan tanpa/dengan pembatasan.
         $rows = $this->mutasi($request, $range, ['4'])
             ->leftJoin('penerimaan as p', fn ($j) => $j->on('p.id', '=', 'je.reference_id')
-                ->whereIn('je.reference_type', ['penerimaan', 'penerimaan_void', 'penerimaan_reklas', 'penerimaan_reklas_void']))
+                ->whereIn('je.reference_type', ['penerimaan', 'penerimaan_void', 'penerimaan_reklas', 'penerimaan_reklas_void', KategoriProgram::REFERENSI]))
             ->groupBy('p.category', DB::raw('LEFT(jl.account_code, 2)'))
             ->selectRaw('p.category, LEFT(jl.account_code, 2) AS kanal, SUM(jl.credit - jl.debit) AS total, '.self::JUMLAH_JURNAL.' AS jumlah')
             ->get();

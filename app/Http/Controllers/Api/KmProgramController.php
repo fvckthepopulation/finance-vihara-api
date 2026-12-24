@@ -6,7 +6,10 @@ use App\Http\Controllers\Controller;
 use App\Models\KmDonation;
 use App\Models\KmProgramAlias;
 use App\Models\KmProgramGroup;
+use App\Models\KmProgramKategori;
 use App\Models\TransactionName;
+use App\Models\Vihara;
+use App\Services\KategoriProgram;
 use App\Services\KmProgramGrouper;
 use App\Services\ViharaScopeService;
 use Carbon\CarbonImmutable;
@@ -14,6 +17,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 
 /**
@@ -164,6 +168,7 @@ class KmProgramController extends Controller
             if (! $into->transaction_name_id && $group->transaction_name_id) {
                 $into->update(['transaction_name_id' => $group->transaction_name_id]);
             }
+            KategoriProgram::gabung($group, $into);
             $group->delete();
             KmProgramGrouper::apply(KmDonation::whereIn('id', $ids)->get());
 
@@ -176,6 +181,77 @@ class KmProgramController extends Controller
         ]);
 
         return response()->json(['group' => $into->fresh(), 'moved' => $moved]);
+    }
+
+    /** Kategori dana program ini per organisasi, isi donasinya, dan riwayatnya. */
+    public function kategori(Request $request, KmProgramGroup $group): JsonResponse
+    {
+        $viharaIds = $request->user()->allowedViharaIds();
+        $jangkauan = fn ($q, string $kolom = 'vihara_id') => $q->when($viharaIds !== null, fn ($w) => $w->whereIn($kolom, $viharaIds));
+
+        $donasi = KmDonation::query()
+            ->join('penerimaan as p', 'p.id', '=', 'km_donations.penerimaan_id')
+            ->where('p.status', 'posted')
+            ->where('km_donations.program_group_id', $group->id)
+            ->tap(fn ($q) => $jangkauan($q, 'km_donations.vihara_id'))
+            ->leftJoin('accounting_periods as t', fn ($j) => $j->on('t.entity_id', '=', 'p.entity_id')
+                ->whereRaw('t.year = EXTRACT(YEAR FROM p.date) AND t.month = EXTRACT(MONTH FROM p.date)')
+                ->where('t.status', 'closed'))
+            ->groupBy('km_donations.vihara_id', 'km_donations.category', 'km_donations.kategori_km')
+            ->orderByDesc(DB::raw('SUM(km_donations.amount)'))
+            ->selectRaw('km_donations.vihara_id, km_donations.category, km_donations.kategori_km, COUNT(*) as n, SUM(km_donations.amount) as s')
+            ->selectRaw('COUNT(t.id) as n_tutup, COALESCE(SUM(km_donations.amount) FILTER (WHERE t.id IS NOT NULL), 0) as s_tutup')
+            ->toBase()->get()->groupBy('vihara_id');
+        $riwayat = KmProgramKategori::with('vihara:id,code,name', 'user:id,name')
+            ->where('program_group_id', $group->id)->tap($jangkauan)->latest('id')->get();
+        $berlaku = $riwayat->unique('vihara_id')->keyBy('vihara_id');
+
+        $organisasi = Vihara::query()
+            ->whereIn('id', $donasi->keys()->merge($berlaku->keys())->unique())
+            ->orderBy('name')->get(['id', 'code', 'name']);
+
+        return response()->json([
+            'program' => ['id' => $group->id, 'name' => $group->name],
+            'organisasi' => $organisasi->map(fn (Vihara $v) => [
+                'vihara_id' => $v->id,
+                'code' => $v->code,
+                'name' => $v->name,
+                'kategori' => $berlaku->get($v->id)?->kategori,
+                'donasi' => ($donasi[$v->id] ?? collect())->map(fn ($r) => [
+                    'category' => $r->category,
+                    'kategori_km' => $r->kategori_km,
+                    'count' => (int) $r->n,
+                    'total' => round((float) $r->s, 2),
+                    'terkunci' => (int) $r->n_tutup,
+                    'total_terkunci' => round((float) $r->s_tutup, 2),
+                ])->values(),
+            ]),
+            'riwayat' => $riwayat->take(20)->map(fn (KmProgramKategori $r) => [
+                'id' => $r->id,
+                'vihara_id' => $r->vihara_id,
+                'vihara_name' => $r->vihara?->name,
+                'kategori' => $r->kategori,
+                'dipindahkan' => $r->dipindahkan,
+                'total' => (float) $r->total,
+                'oleh' => $r->user?->name,
+                'pada' => $r->created_at?->toIso8601String(),
+            ])->values(),
+        ]);
+    }
+
+    /** Atur kategori dana program ini di satu organisasi; kategori null = ikut KM. */
+    public function aturKategori(Request $request, KmProgramGroup $group): JsonResponse
+    {
+        $data = $request->validate([
+            'vihara_id' => ['required', 'integer', 'exists:viharas,id'],
+            'kategori' => ['present', 'nullable', Rule::in(KategoriProgram::PILIHAN)],
+            'pindahkan' => ['sometimes', 'boolean'],
+        ]);
+        ViharaScopeService::guardRecord($request, (int) $data['vihara_id']);
+
+        return response()->json(KategoriProgram::atur(
+            $group, Vihara::findOrFail($data['vihara_id']), $data['kategori'], (bool) ($data['pindahkan'] ?? false), $request->user(),
+        ));
     }
 
     // ------------------------------------------------------------------

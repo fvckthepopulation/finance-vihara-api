@@ -113,6 +113,9 @@ class KmWebhookProcessor
         // nama mentah tetap tersimpan di km_donations.
         $rawName = isset($data['name']) && $data['name'] !== '' ? $data['name'] : null;
         $group = KmProgramGrouper::groupFor($rawName);
+        // Organisasi bisa mengatur sendiri kategori dana program ini.
+        $kategoriKm = $data['category'];
+        $data['category'] = KategoriProgram::untuk($group, (int) $vihara->id, $kategoriKm);
         $masterName = KmProgramGrouper::transactionNameFor($rawName, $group, $data['category'], (int) $vihara->id);
         $nameMatched = $masterName !== null;
 
@@ -122,7 +125,7 @@ class KmWebhookProcessor
 
         PeriodLockService::guard($entityId, $bookDate, 'donation.paid_at');
 
-        $donation = DB::transaction(function () use ($data, $vihara, $entityId, $rawName, $masterName, $group, $paidAt, $bookDate) {
+        $donation = DB::transaction(function () use ($data, $kategoriKm, $vihara, $entityId, $rawName, $masterName, $group, $paidAt, $bookDate) {
             $creditCode = Penerimaan::creditCodeFor($data['category'], 'auto_credit');
             $donorLabel = $data['donor_name'] ?? 'Anonim';
             $nameLabel = $rawName
@@ -168,6 +171,7 @@ class KmWebhookProcessor
                 'ref' => $data['ref'],
                 'vihara_id' => $vihara->id,
                 'category' => $data['category'],
+                'kategori_km' => $kategoriKm,
                 'name' => $rawName,
                 'program_group_id' => $group?->id,
                 'donor_name' => $data['donor_name'] ?? null,

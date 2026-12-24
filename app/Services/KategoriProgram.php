@@ -43,13 +43,13 @@ class KategoriProgram
             ->latest('id')->first();
     }
 
-    /** @return array{dipindahkan: int, total: float, jurnal: int, terkunci: int} */
+    /** @return array{dipindahkan: int, total: float, jurnal: int, terkunci: int, biaya: int, dilepas: float, biaya_terkunci: int} */
     public static function atur(KmProgramGroup $group, Vihara $vihara, ?string $kategori, bool $pindahkan, User $user): array
     {
         return DB::transaction(function () use ($group, $vihara, $kategori, $pindahkan, $user) {
-            $hasil = $pindahkan
+            [$hasil, $pelepasan] = $pindahkan
                 ? self::pindahkan($group, $vihara, $kategori, $user)
-                : ['dipindahkan' => 0, 'total' => 0.0, 'jurnal' => 0, 'terkunci' => 0];
+                : [['dipindahkan' => 0, 'total' => 0.0, 'jurnal' => 0, 'terkunci' => 0, 'biaya' => 0, 'dilepas' => 0.0, 'biaya_terkunci' => 0], []];
 
             KmProgramKategori::create([
                 'program_group_id' => $group->id,
@@ -58,6 +58,7 @@ class KategoriProgram
                 'kategori' => $kategori,
                 'dipindahkan' => $hasil['dipindahkan'],
                 'total' => $hasil['total'],
+                'jurnal_pelepasan' => $pelepasan ?: null,
                 'user_id' => $user->id,
             ]);
 
@@ -74,6 +75,7 @@ class KategoriProgram
             ->update(['program_group_id' => $ke->id]);
     }
 
+    /** @return array{0: array<string, int|float>, 1: list<int>} hasil & id jurnal pelepasannya */
     private static function pindahkan(KmProgramGroup $group, Vihara $vihara, ?string $kategori, User $user): array
     {
         $donasi = KmDonation::query()
@@ -90,6 +92,13 @@ class KategoriProgram
             return $tutup[$p->entity_id.'|'.substr($tanggal, 0, 7)]
                 ??= AccountingPeriod::isLocked((int) $p->entity_id, $p->date);
         });
+        // Biaya lama yang dulu ikut dihitung karena program ini dipindahkan
+        // dilepaskan lagi dari dana yang sekarang ditinggalkannya.
+        $asal = $bisa->pluck('category')->unique();
+        $jurnalLama = KmProgramKategori::query()
+            ->where('program_group_id', $group->id)->where('vihara_id', $vihara->id)
+            ->get()->pluck('jurnal_pelepasan')->flatten()->filter()->values();
+        $asal->each(fn (string $k) => PelepasanPembatasanService::balikkanDariPemindahan($k, $jurnalLama, $user));
         self::pastikanBelumDipakai($bisa, $vihara);
 
         $jurnal = 0;
@@ -97,12 +106,29 @@ class KategoriProgram
             $jurnal += self::pindahkanSatu($d, $kategori ?? $d->kategori_km, $group, $user) ? 1 : 0;
         }
 
-        return [
+        // Biaya sejenis yang sudah tercatat ikut memakai dana yang baru masuk.
+        // Donasi yang tertinggal karena tutup buku tetap membiayai dana asalnya.
+        $biaya = $bisa->concat($terkunci->whereIn('category', $asal))
+            ->groupBy('category')
+            ->map(fn (Collection $k, string $dana) => PelepasanPembatasanService::untukBebanLama(
+                $dana,
+                $vihara->id,
+                $k->map(fn (KmDonation $d) => [
+                    'tanggal' => \Carbon\Carbon::parse($d->penerimaan->date)->toDateString(), 'nilai' => (float) $d->amount,
+                ])->toBase(),
+                $user,
+            ));
+        $pelepasan = $biaya->pluck('jurnal')->flatten(1);
+
+        return [[
             'dipindahkan' => $bisa->count(),
             'total' => round((float) $bisa->sum(fn ($d) => (float) $d->amount), 2),
             'jurnal' => $jurnal,
             'terkunci' => $terkunci->count(),
-        ];
+            'biaya' => $pelepasan->pluck('reference_id')->unique()->count(),
+            'dilepas' => round((float) $pelepasan->sum('total_debit'), 2),
+            'biaya_terkunci' => (int) $biaya->sum('terkunci'),
+        ], $pelepasan->pluck('id')->all()];
     }
 
     /** @return bool true bila perlu jurnal koreksi (pembatasannya berubah) */

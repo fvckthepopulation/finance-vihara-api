@@ -181,11 +181,13 @@ class KmProgramController extends Controller
     // ------------------------------------------------------------------
 
     /**
-     * Potongan & neto transfer KM atas donasi yang tersaring, per status.
+     * Potongan & neto KM atas donasi yang tersaring, per status.
      *
-     * KM memotong per transfer, bukan per donasi. Jadi netonya hanya diisi
+     * Yang sudah ditransfer memakai potongan transfernya, jadi hanya diisi
      * bila semua transfer yang tersentuh tampil utuh; kalau sebagian donasinya
      * tersaring (pencarian, kategori, periode), statusnya tidak dimasukkan.
+     * Yang masih di KM memakai potongan per donasi, dan hanya diisi bila
+     * potongan semua donasinya diketahui.
      *
      * @return array<string, array{komisi: float, neto: float}>
      */
@@ -196,15 +198,26 @@ class KmProgramController extends Controller
             ->groupBy('km_donations.status', 's.id', 's.komisi', 's.net')
             ->selectRaw('km_donations.status, s.id as sid, s.komisi, s.net, COUNT(*) as n')
             ->selectRaw('(SELECT COUNT(*) FROM km_donations x WHERE x.settlement_id = s.id) as semua')
+            ->selectRaw('COUNT(km_donations.komisi) as diketahui, SUM(km_donations.komisi) as potongan, SUM(km_donations.amount) as donasi')
             ->toBase()->get();
+        [$diKm, $transfer] = $baris->partition(fn ($r) => $r->status === KmDonation::STATUS_PAID);
 
-        return $baris->groupBy('status')
+        $hasil = $transfer->groupBy('status')
             ->filter(fn ($g) => $g->every(fn ($r) => $r->sid !== null && (int) $r->n === (int) $r->semua))
             ->map(fn ($g) => [
                 'komisi' => round((float) $g->sum('komisi'), 2),
                 'neto' => round((float) $g->sum('net'), 2),
             ])
             ->all();
+        if ($diKm->isNotEmpty() && $diKm->every(fn ($r) => (int) $r->diketahui === (int) $r->n)) {
+            $komisi = (float) $diKm->sum('potongan');
+            $hasil[KmDonation::STATUS_PAID] = [
+                'komisi' => round($komisi, 2),
+                'neto' => round((float) $diKm->sum('donasi') - $komisi, 2),
+            ];
+        }
+
+        return $hasil;
     }
 
     /**

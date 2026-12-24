@@ -60,11 +60,14 @@ class TransferKm
 
     /**
      * Yang masih menunggu per satu tanggal, beserta jumlahnya: donasi yang
-     * masih di KM (gross) dan transfer yang belum dicocokkan (neto, sebesar
+     * masih di KM dan transfer yang belum dicocokkan, keduanya neto (sebesar
      * uang yang dicari di rekening koran). Nominalnya dari posisi().
      *
+     * Bila ada donasi di KM yang potongannya belum diketahui, `komisi` null
+     * dan `total` memakai nilai donasinya — jangan menebak netonya.
+     *
      * @param  array<int, int>|null  $viharaIds
-     * @return array{di_km: array{jumlah: int, total: float}, ditransfer: array{jumlah: int, total: float}}
+     * @return array{di_km: array{jumlah: int, total: float, donasi: float, komisi: ?float}, ditransfer: array{jumlah: int, total: float}}
      */
     public static function menunggu(string $tanggal, ?array $viharaIds): array
     {
@@ -76,14 +79,21 @@ class TransferKm
             ->leftJoin('km_settlements as s', 's.id', '=', 'd.settlement_id')
             ->where('p.status', 'posted')->where('p.date', '<=', $tanggal)
             ->where(fn ($q) => $q->whereNull('s.id')->orWhere('s.settled_at', '>', $akhirHari))
-            ->count();
+            ->selectRaw('COUNT(*) AS n, COUNT(d.komisi) AS diketahui, COALESCE(SUM(d.komisi), 0) AS komisi')
+            ->first();
+        $komisi = (int) $diKm->diketahui === (int) $diKm->n ? (float) $diKm->komisi : null;
         $transfer = self::dasar($viharaIds, null)
             ->where('s.settled_at', '<=', $akhirHari)
             ->whereRaw('(('.self::TGL_KORAN.') IS NULL OR ('.self::TGL_KORAN.') > ?)', [$tanggal])
             ->count();
 
         return [
-            'di_km' => ['jumlah' => $diKm, 'total' => $posisi['di_km']],
+            'di_km' => [
+                'jumlah' => (int) $diKm->n,
+                'total' => $posisi['di_km'] - ($komisi ?? 0.0),
+                'donasi' => $posisi['di_km'],
+                'komisi' => $komisi,
+            ],
             'ditransfer' => ['jumlah' => $transfer, 'total' => $posisi['neto']],
         ];
     }

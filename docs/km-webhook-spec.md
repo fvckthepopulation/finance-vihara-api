@@ -130,6 +130,7 @@ Vihara Finance otomatis membuat Penerimaan posted:
     "name": "Dana Catupacaya",
     "donor_name": "Bpk. Surya",
     "amount": 500000,
+    "komisi": 5000,
     "paid_at": "2026-07-15T08:00:00+07:00"
   }
 }
@@ -146,6 +147,7 @@ Vihara Finance otomatis membuat Penerimaan posted:
 | `name`           | string\|null    | opsional — nama transaksi (lihat catatan di bawah)            |
 | `donor_name`     | string\|null    | opsional                                                       |
 | `amount`         | number > 0      | wajib, rupiah                                                  |
+| `komisi`         | integer\|null   | opsional — potongan KM untuk donasi ini, 0..`amount`; hanya untuk menampilkan neto. Nilai tidak wajar dikosongkan, donasi tetap diterima |
 | `paid_at`        | ISO-8601        | wajib                                                          |
 
 **Catatan `name`:** dicocokkan ke master `transaction_names` (type `penerimaan`,
@@ -173,6 +175,10 @@ dikosongkan dan respons memuat `"name_matched": false`.
 ```json
 { "already_processed": true, "km_donation_id": 123, "penerimaan_id": 45 }
 ```
+
+Kiriman ulang yang membawa `komisi` mengisi potongan donasi itu bila masih
+kosong dan `km_donation_id`, `ref`, serta `amount` sama persis. Berlaku juga
+untuk donasi yang masih ditahan (`202`). Tidak ada penerimaan atau jurnal baru.
 
 `202` organisasi belum dipetakan (lihat Pencocokan vihara) · `401` token
 salah · `422` validasi gagal (tanpa ULID & kode tak dikenal, kategori bukan

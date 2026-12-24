@@ -254,7 +254,7 @@ class TransferKmTerlihatTest extends TestCase
 
         $k = $kartu();
         $this->assertEquals(['count' => 2, 'amount' => 750000, 'komisi' => 10000, 'neto' => 740000], $k['ditransfer']);
-        // Belum ditransfer: potongannya belum diketahui.
+        // Belum ditransfer dan KM tidak mengirim potongannya.
         $this->assertNull($k['paid']['neto']);
         $this->assertNull($k['settled']['neto']);
 

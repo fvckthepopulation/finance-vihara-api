@@ -13,7 +13,9 @@ class KmProgramKategori extends Model
 
     protected $table = 'km_program_kategori';
 
-    protected $fillable = ['program_group_id', 'program', 'vihara_id', 'kategori', 'dipindahkan', 'total', 'user_id'];
+    protected $fillable = ['program_group_id', 'program', 'vihara_id', 'kategori', 'dipindahkan', 'total', 'jurnal_pelepasan', 'user_id'];
+
+    protected $casts = ['jurnal_pelepasan' => 'array'];
 
     public function vihara(): BelongsTo
     {

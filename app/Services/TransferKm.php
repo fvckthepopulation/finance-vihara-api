@@ -58,6 +58,36 @@ class TransferKm
         ];
     }
 
+    /**
+     * Yang masih menunggu per satu tanggal, beserta jumlahnya: donasi yang
+     * masih di KM (gross) dan transfer yang belum dicocokkan (neto, sebesar
+     * uang yang dicari di rekening koran). Nominalnya dari posisi().
+     *
+     * @param  array<int, int>|null  $viharaIds
+     * @return array{di_km: array{jumlah: int, total: float}, ditransfer: array{jumlah: int, total: float}}
+     */
+    public static function menunggu(string $tanggal, ?array $viharaIds): array
+    {
+        $posisi = self::posisi($tanggal, $viharaIds);
+        $akhirHari = self::akhirHari($tanggal);
+
+        $diKm = self::batasi(DB::table('km_donations as d'), 'd.vihara_id', $viharaIds, null)
+            ->join('penerimaan as p', 'p.id', '=', 'd.penerimaan_id')
+            ->leftJoin('km_settlements as s', 's.id', '=', 'd.settlement_id')
+            ->where('p.status', 'posted')->where('p.date', '<=', $tanggal)
+            ->where(fn ($q) => $q->whereNull('s.id')->orWhere('s.settled_at', '>', $akhirHari))
+            ->count();
+        $transfer = self::dasar($viharaIds, null)
+            ->where('s.settled_at', '<=', $akhirHari)
+            ->whereRaw('(('.self::TGL_KORAN.') IS NULL OR ('.self::TGL_KORAN.') > ?)', [$tanggal])
+            ->count();
+
+        return [
+            'di_km' => ['jumlah' => $diKm, 'total' => $posisi['di_km']],
+            'ditransfer' => ['jumlah' => $transfer, 'total' => $posisi['neto']],
+        ];
+    }
+
     /** Uang KM yang tercatat masuk rekening koran dalam rentang tanggal (neto). */
     public static function netoMasuk(string $dari, string $sampai, ?array $viharaIds): float
     {

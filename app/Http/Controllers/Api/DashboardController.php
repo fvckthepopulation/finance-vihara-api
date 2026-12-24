@@ -201,7 +201,7 @@ class DashboardController extends Controller
         // membedakan tanpa/dengan pembatasan.
         $rows = $this->mutasi($request, $range, ['4'])
             ->leftJoin('penerimaan as p', fn ($j) => $j->on('p.id', '=', 'je.reference_id')
-                ->whereIn('je.reference_type', ['penerimaan', 'penerimaan_void', 'penerimaan_reklas']))
+                ->whereIn('je.reference_type', ['penerimaan', 'penerimaan_void', 'penerimaan_reklas', 'penerimaan_reklas_void']))
             ->groupBy('p.category', DB::raw('LEFT(jl.account_code, 2)'))
             ->selectRaw('p.category, LEFT(jl.account_code, 2) AS kanal, SUM(jl.credit - jl.debit) AS total, '.self::JUMLAH_JURNAL.' AS jumlah')
             ->get();

@@ -77,6 +77,18 @@ class VoidService
             if ($record instanceof \App\Models\Pembayaran) {
                 PelepasanPembatasanService::balikkan($record, $user, $reason);
             }
+            // Donasi yang sudah diidentifikasi punya jurnal kedua (Dr 2310 /
+            // Kr 4xxx). Tanpa ikut dibalik, pendapatannya tertinggal dan 2310
+            // menjadi minus. Tanggalnya sendiri, jadi kunci periodenya juga
+            // diperiksa sendiri (di balikJurnal).
+            if ($record instanceof \App\Models\Penerimaan) {
+                JournalEntry::query()
+                    ->where('reference_type', 'penerimaan_reklas')
+                    ->where('reference_id', $record->id)
+                    ->whereNull('voided_at')
+                    ->get()
+                    ->each(fn (JournalEntry $reklas) => RekonPosting::balikJurnal($reklas, $user, $reason));
+            }
             $kode = $record->code ?? "JE#{$asal->id}";
             // Kas kecil tidak punya nomor dokumen; pembaliknya menyebut
             // keperluan yang sama dengan jurnal aslinya (FV-87).

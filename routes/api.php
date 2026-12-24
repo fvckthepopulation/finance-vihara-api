@@ -52,6 +52,8 @@ Route::middleware(['auth:sanctum', 'user.aktif'])->group(function () {
 
     // Dashboard summary — semua role terautentikasi boleh lihat ringkasan.
     Route::get('/dashboard', [DashboardController::class, 'summary']);
+    // Statistik donasi memuat nama donatur, jadi izinnya sama dengan Dana Umat.
+    Route::get('/dashboard/donasi', [DashboardController::class, 'donasi'])->middleware('can:penerimaan.view');
 
     // --- Kas/Bank + Petty Cash + Rekonsiliasi ---
 

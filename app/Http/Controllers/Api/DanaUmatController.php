@@ -27,6 +27,12 @@ class DanaUmatController extends Controller
         'dana_paramita'    => 'Dana Paramita',
     ];
 
+    /**
+     * Label program: kelompok program KM (alias g) untuk donasi KalyanaMitta,
+     * Nama Penerimaan (master) untuk input manual. Dipakai juga Dashboard.
+     */
+    public const LABEL_PROGRAM = "COALESCE(g.name, penerimaan.name, CASE WHEN penerimaan.method = 'auto_credit' THEN '(tanpa nama program)' ELSE '(tanpa nama)' END)";
+
     /** Batas baris detail per kategori. */
     private const ROWS_CAP = 100;
 
@@ -58,9 +64,7 @@ class DanaUmatController extends Controller
             ->when($source === 'km', fn ($q) => $q->where('penerimaan.method', 'auto_credit'))
             ->when($source === 'manual', fn ($q) => $q->where('penerimaan.method', '!=', 'auto_credit'));
 
-        // Label program: kelompok program KM untuk donasi KalyanaMitta,
-        // Nama Penerimaan (master) untuk input manual.
-        $programLabel = "COALESCE(g.name, penerimaan.name, CASE WHEN penerimaan.method = 'auto_credit' THEN '(tanpa nama program)' ELSE '(tanpa nama)' END)";
+        $programLabel = self::LABEL_PROGRAM;
         $withProgram = fn ($q) => $q
             ->leftJoin('km_donations as kd', 'kd.penerimaan_id', '=', 'penerimaan.id')
             ->leftJoin('km_program_groups as g', 'g.id', '=', 'kd.program_group_id');

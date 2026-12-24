@@ -11,6 +11,7 @@ use App\Models\ViharaBankAccount;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 
 /**
  * Memproses webhook KM yang sudah divalidasi untuk organisasi yang sudah
@@ -29,7 +30,35 @@ class KmWebhookProcessor
      */
     public const FIELD_REKENING = 'settlement.bank_account_number';
 
-    /** Donasi sudah pernah diproses → body "already_processed", selain itu null. */
+    /**
+     * Potongan KM untuk satu donasi (rupiah bulat, 0..amount). Hanya dipakai
+     * untuk menampilkan neto, jadi nilai yang tidak wajar dikosongkan dan
+     * dicatat di log — donasinya sendiri tidak boleh ikut tertolak.
+     */
+    public static function komisiDonasi(array $data): ?int
+    {
+        $komisi = $data['komisi'] ?? null;
+        if ($komisi === null) {
+            return null;
+        }
+        if (is_numeric($komisi) && floor((float) $komisi) === (float) $komisi
+            && $komisi >= 0 && $komisi <= $data['amount']) {
+            return (int) $komisi;
+        }
+        Log::warning('KM webhook: potongan donasi tidak wajar, dikosongkan', [
+            'ref' => $data['ref'], 'komisi' => $komisi, 'amount' => $data['amount'],
+        ]);
+
+        return null;
+    }
+
+    /**
+     * Donasi sudah pernah diproses → body "already_processed", selain itu null.
+     *
+     * Kiriman ulang boleh membawa potongan yang dulu belum dikirim. Diisi
+     * hanya bila masih kosong dan donasinya sama persis (id, ref, nominal):
+     * pencarian di bawah memakai id ATAU ref, jadi bisa menunjuk donasi lain.
+     */
     public static function alreadyDonation(array $data): ?array
     {
         $existing = KmDonation::query()
@@ -37,11 +66,23 @@ class KmWebhookProcessor
             ->orWhere('ref', $data['ref'])
             ->first();
 
+        if ($existing && isset($data['komisi']) && self::donasiSama($data, $existing->km_donation_id, $existing->ref, $existing->amount)) {
+            KmDonation::whereKey($existing->id)->whereNull('komisi')->update(['komisi' => $data['komisi']]);
+        }
+
         return $existing ? [
             'already_processed' => true,
             'km_donation_id' => (int) $existing->km_donation_id,
             'penerimaan_id' => $existing->penerimaan_id,
         ] : null;
+    }
+
+    /** Kiriman ini donasi yang sama persis dengan yang tersimpan? */
+    public static function donasiSama(array $data, mixed $kmDonationId, mixed $ref, mixed $amount): bool
+    {
+        return (int) $data['km_donation_id'] === (int) $kmDonationId
+            && $data['ref'] === $ref
+            && round((float) $data['amount'], 2) === round((float) $amount, 2);
     }
 
     public static function alreadySettlement(array $data): ?array
@@ -132,6 +173,7 @@ class KmWebhookProcessor
                 'donor_name' => $data['donor_name'] ?? null,
                 'donor_phone' => $data['donor_phone'] ?? null,
                 'amount' => $data['amount'],
+                'komisi' => $data['komisi'] ?? null,
                 'status' => 'paid',
                 'paid_at' => $paidAt,
                 'penerimaan_id' => $penerimaan->id,

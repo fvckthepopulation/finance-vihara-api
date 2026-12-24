@@ -66,7 +66,10 @@ class KmWebhookController extends Controller
             'donation.donor_phone' => ['sometimes', 'nullable', 'string', 'max:30'],
             'donation.amount' => ['required', 'numeric', 'gt:0'],
             'donation.paid_at' => ['required', 'date'],
+            // Tanpa aturan: nilai tidak wajar dikosongkan, bukan menolak donasinya.
+            'donation.komisi' => ['sometimes', 'nullable'],
         ])['donation'];
+        $data['komisi'] = KmWebhookProcessor::komisiDonasi($data);
 
         // Idempotensi: km_donation_id / ref sudah pernah diproses → 200.
         if ($done = KmWebhookProcessor::alreadyDonation($data)) {
@@ -169,6 +172,8 @@ class KmWebhookController extends Controller
             // Event yang sama sudah ditahan (KM mengirim ulang) → jawab sama.
             $held = KmPendingEvent::query()->where('event_type', $type)->where('ref', $data['ref'])->first();
             if ($held) {
+                $this->lengkapiKomisi($held, $data);
+
                 return $this->heldResponse($held, true);
             }
 
@@ -194,6 +199,18 @@ class KmWebhookController extends Controller
 
             return response()->json($body, $status);
         });
+    }
+
+    /** Donasi yang masih tertahan dikirim ulang dengan potongannya → isi bila masih kosong. */
+    private function lengkapiKomisi(KmPendingEvent $held, array $data): void
+    {
+        $lama = $held->payload;
+        if ($held->event_type === KmPendingEvent::TYPE_DONATION_PAID
+            && in_array($held->status, KmPendingEvent::OPEN, true)
+            && isset($data['komisi']) && ! isset($lama['komisi'])
+            && KmWebhookProcessor::donasiSama($data, $lama['km_donation_id'], $lama['ref'], $lama['amount'])) {
+            $held->update(['payload' => ['komisi' => $data['komisi']] + $lama]);
+        }
     }
 
     /**

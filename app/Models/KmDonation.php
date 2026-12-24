@@ -16,7 +16,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  */
 #[Fillable([
     'km_donation_id', 'ref', 'vihara_id', 'category', 'name', 'program_group_id', 'donor_name', 'donor_phone',
-    'amount', 'status', 'paid_at', 'settled_at', 'settlement_id', 'penerimaan_id',
+    'amount', 'komisi', 'status', 'paid_at', 'settled_at', 'settlement_id', 'penerimaan_id',
 ])]
 class KmDonation extends Model
 {
@@ -36,6 +36,7 @@ class KmDonation extends Model
     {
         return [
             'amount' => 'decimal:2',
+            'komisi' => 'decimal:2',
             'paid_at' => 'datetime',
             'settled_at' => 'datetime',
         ];

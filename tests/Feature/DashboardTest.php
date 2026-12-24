@@ -246,7 +246,7 @@ class DashboardTest extends TestCase
 
         // Keadaan hari ini, walau periode yang dibuka lain.
         $p = $this->dashboard('mode=bulan&year=2026&month=2')['perlu_dikerjakan'];
-        $this->assertEquals(['jumlah' => 1, 'total' => 50000], $p['di_km']);
+        $this->assertEquals(['jumlah' => 1, 'total' => 50000, 'donasi' => 50000, 'komisi' => null], $p['di_km']);
         $this->assertEquals(['jumlah' => 1, 'total' => 740000], $p['ditransfer']);
         $this->assertSame(1, $p['persetujuan']);
     }

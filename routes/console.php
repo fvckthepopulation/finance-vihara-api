@@ -10,3 +10,7 @@ Artisan::command('inspire', function () {
 
 // Kirim ulang kabar settlement KM yang sudah direkon (yang gagal saat rekon selesai).
 Schedule::command('km:kirim-kabar-rekon')->everyMinute()->withoutOverlapping();
+
+// Kabar WhatsApp donasi KM yang sudah dibayar. Tidak berbuat apa-apa selama
+// WA_DONASI_ENABLED mati; jeda antar pesan & jam malam diatur di KabarDonasiMasuk.
+Schedule::command('wa:kabar-donasi')->everyMinute()->withoutOverlapping();

@@ -5,16 +5,24 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\User;
 use App\Models\Vihara;
+use App\Services\WhatsApp;
 use Database\Seeders\RbacSeeder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Validation\ValidationException;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
 use Spatie\Permission\PermissionRegistrar;
 
 class AdminController extends Controller
 {
+    /** Isian WhatsApp pada formulir pengguna; diperiksa lebih lanjut di isianWa(). */
+    private const ATURAN_WA = [
+        'no_wa' => ['sometimes', 'nullable', 'string', 'max:30'],
+        'wa_donasi' => ['sometimes', 'boolean'],
+    ];
+
     /**
      * GET /api/admin/users — list with roles + scope.
      *
@@ -40,7 +48,7 @@ class AdminController extends Controller
             });
         }
 
-        $kolom = ['id', 'name', 'email', 'entity_id', 'scope_type', 'active', 'created_at'];
+        $kolom = ['id', 'name', 'email', 'entity_id', 'scope_type', 'active', 'no_wa', 'wa_donasi_sejak', 'created_at'];
 
         // paginate=1 dipakai halaman Admin -> Users. Bentuk lama (array
         // penuh) dipertahankan supaya pemanggil lain tidak ikut berubah.
@@ -74,11 +82,12 @@ class AdminController extends Controller
             'vihara_ids.*' => ['integer', 'exists:viharas,id'],
             // Kompat klien lama: satu vihara.
             'vihara_id' => ['sometimes', 'nullable', 'integer', 'exists:viharas,id'],
-        ]);
+        ] + self::ATURAN_WA);
 
         $scope = $this->resolveScopeInput($request, $data);
+        $wa = $this->isianWa($data, new User);
 
-        $user = User::create([
+        $user = new User([
             'name' => $data['name'],
             'email' => $data['email'],
             'password' => Hash::make($data['password']),
@@ -87,6 +96,7 @@ class AdminController extends Controller
             'active' => $data['active'] ?? true,
             'email_verified_at' => now(),
         ]);
+        $user->forceFill($wa)->save();
         $user->syncRoles([$data['role']]);
         $user->viharas()->sync($scope['vihara_ids']);
 
@@ -111,7 +121,8 @@ class AdminController extends Controller
             'vihara_ids' => ['sometimes', 'array'],
             'vihara_ids.*' => ['integer', 'exists:viharas,id'],
             'vihara_id' => ['sometimes', 'nullable', 'integer', 'exists:viharas,id'],
-        ]);
+        ] + self::ATURAN_WA);
+        $user->forceFill($this->isianWa($data, $user));
 
         if (isset($data['password']) && $data['password']) {
             $user->password = Hash::make($data['password']);
@@ -199,6 +210,8 @@ class AdminController extends Controller
             'entity' => $user->entity,
             'scope_type' => $user->scope_type,
             'active' => (bool) $user->active,
+            'no_wa' => $user->no_wa,
+            'wa_donasi' => $user->wa_donasi_sejak !== null,
             'viharas' => $user->viharas->map(fn ($v) => [
                 'id' => $v->id, 'code' => $v->code, 'name' => $v->name,
             ])->values(),
@@ -206,6 +219,39 @@ class AdminController extends Controller
             'vihara_id' => $user->primary_vihara_id,
             'roles' => $user->roles->pluck('name')->values(),
             'created_at' => $user->created_at,
+        ];
+    }
+
+    /**
+     * Nomor WhatsApp & centang "kabari saat ada donasi dibayar". Isian yang
+     * tidak dikirim tidak diubah. Nomor ganda ditolak supaya satu orang tidak
+     * menerima pesan yang sama berkali-kali.
+     *
+     * @param  array<string, mixed>  $data
+     * @return array<string, mixed> kolom users yang berubah
+     */
+    private function isianWa(array $data, User $user): array
+    {
+        $tolak = fn (string $pesan) => throw ValidationException::withMessages(['no_wa' => [$pesan]]);
+
+        $nomor = $user->no_wa;
+        if (array_key_exists('no_wa', $data)) {
+            $isi = trim((string) $data['no_wa']);
+            $nomor = $isi === '' ? null : (WhatsApp::rapikan($isi) ?? $tolak('Nomor WhatsApp tidak sah. Contoh: 0812 3456 7890.'));
+            if ($nomor !== null && User::query()->where('no_wa', $nomor)->whereKeyNot($user->id)->exists()) {
+                $tolak('Nomor WhatsApp ini sudah dipakai pengguna lain.');
+            }
+        }
+        $kabari = array_key_exists('wa_donasi', $data) ? (bool) $data['wa_donasi'] : $user->wa_donasi_sejak !== null;
+        if ($kabari && $nomor === null) {
+            $tolak('Isi nomor WhatsApp dulu untuk menerima kabar donasi.');
+        }
+
+        return [
+            'no_wa' => $nomor,
+            'wa_donasi_sejak' => $kabari ? ($user->wa_donasi_sejak ?? now()) : null,
+            // Nomor diperbaiki → langsung dicoba lagi.
+            'wa_donasi_gagal_at' => $nomor === $user->no_wa ? $user->wa_donasi_gagal_at : null,
         ];
     }
 

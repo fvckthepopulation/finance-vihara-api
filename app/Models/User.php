@@ -14,7 +14,7 @@ use Laravel\Sanctum\HasApiTokens;
 use Spatie\Permission\Traits\HasRoles;
 
 #[Fillable(['name', 'email', 'password', 'entity_id', 'scope_type', 'active'])]
-#[Hidden(['password', 'remember_token'])]
+#[Hidden(['password', 'remember_token', 'no_wa', 'wa_donasi_sejak', 'wa_donasi_gagal_at'])]
 class User extends Authenticatable
 {
     /** @use HasFactory<UserFactory> */
@@ -136,6 +136,8 @@ class User extends Authenticatable
             'active' => 'boolean',
             'email_verified_at' => 'datetime',
             'password' => 'hashed',
+            'wa_donasi_sejak' => 'datetime',
+            'wa_donasi_gagal_at' => 'datetime',
         ];
     }
 }

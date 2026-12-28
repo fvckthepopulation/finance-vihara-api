@@ -112,7 +112,7 @@ class BaselineEntityCoaSeeder extends Seeder
 
             // ---- 7. Beban Fundraising ----
             ['7000', 'BEBAN FUNDRAISING',                         'expense',   null,   true,  false, false],
-            ['7140', 'Biaya Platform / Komisi KalyanaMitta',      'expense',   '7000', false, true,  false],
+            ['7140', 'Komisi KalyanaMitta',                       'expense',   '7000', false, true,  false],
 
             // ---- 9. Clearing / Rekonsiliasi (sementara) ----
             ['9000', 'CLEARING / REKONSILIASI (SEMENTARA)',       'asset',     null,   true,  false, false],

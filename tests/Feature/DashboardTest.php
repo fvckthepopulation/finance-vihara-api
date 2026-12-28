@@ -191,7 +191,7 @@ class DashboardTest extends TestCase
         $keluar = array_column($d['pengeluaran']['by_dana'], 'total', 'dana');
         $this->assertEquals([
             'Beban Kegiatan Bhikkhu / Sangha' => 75000, 'Kas Kecil' => 30000,
-            'Biaya Platform / Komisi KalyanaMitta' => 10000, 'Beban Bank' => 6500,
+            'Komisi KalyanaMitta' => 10000, 'Beban Bank' => 6500,
         ], $keluar);
         $this->assertEquals($d['pengeluaran']['total'], array_sum($keluar));
     }

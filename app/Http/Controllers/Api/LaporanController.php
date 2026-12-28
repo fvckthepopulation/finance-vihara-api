@@ -602,7 +602,7 @@ class LaporanController extends Controller
         $bebanRows = [
             ['group' => 'program', 'label' => 'Beban Program (Bhikkhu, Perayaan, Paramita)', 'total' => $this->fmt($bebanProgram)],
             ['group' => 'admin', 'label' => 'Beban Administrasi & Umum (Operasional, Bank, Lainnya)', 'total' => $this->fmt($bebanAdmin)],
-            ['group' => 'fundraising', 'label' => 'Beban Fundraising (Komisi Platform KM)', 'total' => $this->fmt($bebanFundraising)],
+            ['group' => 'fundraising', 'label' => 'Beban Fundraising (Komisi KalyanaMitta)', 'total' => $this->fmt($bebanFundraising)],
         ];
 
         $penghasilan = [

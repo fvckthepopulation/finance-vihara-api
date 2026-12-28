@@ -63,6 +63,9 @@ class DashboardController extends Controller
         . " AND COALESCE(je.reference_type, '') <> '".KategoriProgram::REFERENSI."')"
         . " - COUNT(DISTINCT je.id) FILTER (WHERE je.reference_type LIKE '%void')";
 
+    /** Beban komisi KalyanaMitta. */
+    private const AKUN_KOMISI_KM = '7140';
+
     public function summary(Request $request): JsonResponse
     {
         [$periode, $range] = $this->periode($request);
@@ -262,6 +265,8 @@ class DashboardController extends Controller
         return [
             'total' => round((float) $rows->sum('total'), 2),
             'count' => (int) $rows->sum('jumlah'),
+            // Bagian dari total di atas; disebut di kartu Total pengeluaran.
+            'komisi_km' => round((float) $rows->where('kunci', self::AKUN_KOMISI_KM)->sum('total'), 2),
             'by_dana' => self::urutkan($baris),
         ];
     }

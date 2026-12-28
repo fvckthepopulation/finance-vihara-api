@@ -196,6 +196,33 @@ class DashboardTest extends TestCase
         $this->assertEquals($d['pengeluaran']['total'], array_sum($keluar));
     }
 
+    public function test_komisi_km_disebut_terpisah_dari_total_pengeluaran(): void
+    {
+        // Tanpa komisi.
+        $this->jurnal('manual', [['5100', 75000, 0], ['1120', 0, 75000]]);
+        $this->sebagai('admin@vihara.test');
+        $this->assertEquals(0, $this->dashboard()['pengeluaran']['komisi_km']);
+
+        // Campuran: komisi 10.000 dari donasi yang sudah dicocokkan.
+        $this->donasiKm(1, 500000);
+        $id = $this->transferKm([1], 500000, 10000);
+        $this->assertEquals(0, $this->dashboard()['pengeluaran']['komisi_km']); // belum dicocokkan
+        $this->approveTransfer($id);
+        $keluar = $this->dashboard()['pengeluaran'];
+        $this->assertEquals(10000, $keluar['komisi_km']);
+        $this->assertEquals(85000, $keluar['total']);
+
+        // Hanya komisi: sama dengan total. Kas kecil tidak pernah dihitung komisi.
+        $this->jurnal('manual', [['1120', 75000, 0], ['5100', 0, 75000]]);
+        $keluar = $this->dashboard()['pengeluaran'];
+        $this->assertEquals($keluar['total'], $keluar['komisi_km']);
+        $this->jurnal('petty_cash', [['7140', 2000, 0], ['1110', 0, 2000]]);
+        $this->assertEquals(10000, $this->dashboard()['pengeluaran']['komisi_km']);
+
+        // Bulan lain tidak ikut.
+        $this->assertEquals(0, $this->dashboard('mode=bulan&year=2026&month=6')['pengeluaran']['komisi_km']);
+    }
+
     public function test_tren_memuat_dua_belas_bulan(): void
     {
         $this->isiLengkap();

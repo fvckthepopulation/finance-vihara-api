@@ -223,7 +223,7 @@ class AdminController extends Controller
     }
 
     /**
-     * Nomor WhatsApp & centang "kabari saat ada donasi dibayar". Isian yang
+     * Nomor WhatsApp & centang "kabari saat KM mentransfer donasi". Isian yang
      * tidak dikirim tidak diubah. Nomor ganda ditolak supaya satu orang tidak
      * menerima pesan yang sama berkali-kali.
      *
@@ -244,7 +244,7 @@ class AdminController extends Controller
         }
         $kabari = array_key_exists('wa_donasi', $data) ? (bool) $data['wa_donasi'] : $user->wa_donasi_sejak !== null;
         if ($kabari && $nomor === null) {
-            $tolak('Isi nomor WhatsApp dulu untuk menerima kabar donasi.');
+            $tolak('Isi nomor WhatsApp dulu untuk menerima kabar transfer KalyanaMitta.');
         }
 
         return [

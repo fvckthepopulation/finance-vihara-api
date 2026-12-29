@@ -43,10 +43,10 @@ return [
         'kirim_di_lokal' => (bool) env('WA_KIRIM_DI_LOKAL', false),
     ],
 
-    // Kabar WhatsApp ke admin saat donasi KM sudah dibayar (KabarDonasiMasuk).
+    // Kabar WhatsApp ke admin saat Finance KM sudah mentransfer & settle (KabarTransferKm).
     'wa_donasi' => [
         'aktif' => (bool) env('WA_DONASI_ENABLED', false),
-        'jeda_menit' => (int) env('WA_DONASI_JEDA_MENIT', 180),
+        'jeda_menit' => (int) env('WA_DONASI_JEDA_MENIT', 30),
         'tenang_mulai' => (int) env('WA_DONASI_TENANG_MULAI', 21),
         'tenang_selesai' => (int) env('WA_DONASI_TENANG_SELESAI', 7),
     ],
